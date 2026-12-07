@@ -8,7 +8,6 @@ import {
 import {
   Calculator,
   Check,
-  Compass,
   Copy,
   KeyRound,
   LayoutDashboard,
@@ -319,13 +318,6 @@ export default function App() {
         }),
       };
     });
-  }
-
-  function handleEnterDemoMode() {
-    setAuthError(null);
-    setCloudError(null);
-    setDemoMode(true);
-    setActiveTab('itinerary');
   }
 
   function handleResetDemo() {
@@ -949,7 +941,7 @@ export default function App() {
     );
   }
 
-  // 2. Welcome & Sign-In Screen (with instant Pre-Filled Interactive Demo access for evaluators)
+  // 2. Welcome & Sign-In Screen
   if (!user && !demoMode) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col">
@@ -964,14 +956,6 @@ export default function App() {
               <span className="hidden sm:inline text-xs text-[#57534E]">Collaborative Travel Ledger</span>
             </div>
             <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleEnterDemoMode}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-[#18181B] border border-[#E5E2DC] rounded-lg hover:bg-[#FAF9F6] transition-colors whitespace-nowrap min-h-[40px]"
-              >
-                <Compass className="w-3.5 h-3.5 text-[#1D4ED8]" aria-hidden="true" />
-                <span>Try Demo Trip</span>
-              </button>
               <button
                 type="button"
                 onClick={handleSignIn}
@@ -990,13 +974,13 @@ export default function App() {
             <div className="space-y-3">
               <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8]">
                 <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-                <span>Real-Time Multi-User &amp; Pre-Filled Demo Mode</span>
+                <span>Real-Time Multi-User Cloud Sync</span>
               </div>
               <h1 className="font-serif text-3xl sm:text-4xl font-semibold text-[#18181B] leading-tight">
                 Plan multi-stop trips and settle group expenses fairly.
               </h1>
               <p className="text-sm text-[#57534E] leading-relaxed">
-                Sign in with Google for real-time collaborative Firestore sync across your group, or launch the pre-filled Rajasthan demo trip immediately to explore multi-stop routes, late-joiner splits, and minimized settlements.
+                Sign in with Google for real-time collaborative Firestore sync across your group to plan multi-stop routes, track late-joiner expense splits, and generate minimized settlements.
               </p>
             </div>
 
@@ -1027,7 +1011,7 @@ export default function App() {
               </div>
             </div>
 
-            <div className="pt-2 space-y-2.5">
+            <div className="pt-2">
               <button
                 type="button"
                 onClick={handleSignIn}
@@ -1035,15 +1019,7 @@ export default function App() {
                 className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors disabled:opacity-60 min-h-[44px]"
               >
                 <LogIn className="w-4 h-4" aria-hidden="true" />
-                <span>{signingIn ? 'Opening Google Sign-In...' : 'Sign in with Google (Cloud Sync)'}</span>
-              </button>
-              <button
-                type="button"
-                onClick={handleEnterDemoMode}
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium text-[#18181B] bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg hover:border-[#18181B] transition-colors min-h-[44px]"
-              >
-                <Compass className="w-4 h-4 text-[#1D4ED8]" aria-hidden="true" />
-                <span>Explore Pre-Filled Rajasthan Demo (No Sign-In)</span>
+                <span>{signingIn ? 'Opening Google Sign-In...' : 'Sign in with Google'}</span>
               </button>
             </div>
           </div>
