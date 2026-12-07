@@ -6,7 +6,7 @@ interface CreateTripModalProps {
   isOpen: boolean;
   isSignedIn: boolean;
   onClose: () => void;
-  onSignIn: () => Promise<void>;
+  onSignIn: () => void | Promise<void>;
   onCreateTrip: (input: {
     name: string;
     origin: string;
@@ -103,7 +103,7 @@ export function CreateTripModal({
         {!isSignedIn ? (
           <div className="p-6 space-y-4">
             <p className="text-sm text-[#57534E] leading-relaxed">
-              Sign in with your Google account to create a persistent trip ledger, generate a shareable invite link, and sync expenses with friends in real time.
+              Sign in with your email account to create a persistent trip ledger, generate a shareable invite link, and sync expenses with friends in real time.
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -118,7 +118,7 @@ export function CreateTripModal({
                 onClick={onSignIn}
                 className="px-4 py-2 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A]"
               >
-                Sign in with Google
+                Sign in with Email
               </button>
             </div>
           </div>
@@ -270,7 +270,7 @@ interface JoinTripModalProps {
   initialCode?: string;
   isSignedIn: boolean;
   onClose: () => void;
-  onSignIn: () => Promise<void>;
+  onSignIn: () => void | Promise<void>;
   onJoinTrip: (code: string) => Promise<void>;
 }
 
@@ -342,7 +342,7 @@ export function JoinTripModal({
         {!isSignedIn ? (
           <div className="p-6 space-y-4">
             <p className="text-sm text-[#57534E] leading-relaxed">
-              Sign in with Google first to join a shared trip ledger using an invite code.
+              Sign in with your email account first to join a shared trip ledger using an invite code.
             </p>
             <div className="flex justify-end gap-2">
               <button
@@ -357,7 +357,7 @@ export function JoinTripModal({
                 onClick={onSignIn}
                 className="px-4 py-2 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A]"
               >
-                Sign in with Google
+                Sign in with Email
               </button>
             </div>
           </div>

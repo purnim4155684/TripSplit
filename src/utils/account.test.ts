@@ -74,8 +74,8 @@ test('profile completion status flags missing contact and payment details for Da
   assert.equal(complete.missingLabels.length, 0);
 });
 
-test('post-Google onboarding guard blocks Dashboard until all mandatory registration fields and password are set', () => {
-  assert.equal(requiresAccountOnboarding(null, ['google.com']), true);
+test('account onboarding guard requires phone and password while keeping emergency contact and UPI optional', () => {
+  assert.equal(requiresAccountOnboarding(null, ['password']), true);
   assert.equal(
     requiresAccountOnboarding(
       {
@@ -83,22 +83,9 @@ test('post-Google onboarding guard blocks Dashboard until all mandatory registra
         phone: null,
         emergencyContact: null,
         paymentHandle: null,
-        hasPassword: false,
+        hasPassword: true,
       },
-      ['google.com'],
-    ),
-    true,
-  );
-  assert.equal(
-    requiresAccountOnboarding(
-      {
-        onboardingCompleted: true,
-        phone: '9876543210',
-        emergencyContact: 'Father - 9811122233',
-        paymentHandle: 'aman@upi',
-        hasPassword: false,
-      },
-      ['google.com'],
+      ['password'],
     ),
     true,
   );
@@ -108,25 +95,12 @@ test('post-Google onboarding guard blocks Dashboard until all mandatory registra
         onboardingCompleted: true,
         phone: '9876543210',
         emergencyContact: null,
-        paymentHandle: 'aman@upi',
-        hasPassword: true,
-      },
-      ['google.com', 'password'],
-    ),
-    true,
-  );
-  assert.equal(
-    requiresAccountOnboarding(
-      {
-        onboardingCompleted: true,
-        phone: '9876543210',
-        emergencyContact: 'Father - 9811122233',
         paymentHandle: '',
         hasPassword: true,
       },
-      ['google.com', 'password'],
+      ['password'],
     ),
-    true,
+    false,
   );
   assert.equal(
     requiresAccountOnboarding(
@@ -137,7 +111,7 @@ test('post-Google onboarding guard blocks Dashboard until all mandatory registra
         paymentHandle: 'aman@upi',
         hasPassword: true,
       },
-      ['google.com', 'password'],
+      ['password'],
     ),
     false,
   );

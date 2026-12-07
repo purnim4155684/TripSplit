@@ -71,14 +71,6 @@ export function MyAccountView({
       setError('Phone number must be exactly 10 digits.');
       return;
     }
-    if (!emergencyContact.trim()) {
-      setError('Emergency contact cannot be empty.');
-      return;
-    }
-    if (!paymentHandle.trim()) {
-      setError('Payment / UPI handle cannot be empty.');
-      return;
-    }
 
     setSaving(true);
     try {
@@ -223,7 +215,6 @@ export function MyAccountView({
               <input
                 id="acct-emergency"
                 type="text"
-                required
                 maxLength={120}
                 value={emergencyContact}
                 onChange={(e) => setEmergencyContact(e.target.value)}
@@ -242,7 +233,6 @@ export function MyAccountView({
               <input
                 id="acct-payment"
                 type="text"
-                required
                 maxLength={80}
                 value={paymentHandle}
                 onChange={(e) => setPaymentHandle(e.target.value)}
@@ -273,13 +263,7 @@ export function MyAccountView({
             </div>
             <div className="space-y-2 text-xs text-[#57534E]">
               <div className="flex items-center justify-between py-1.5 border-b border-[#E5E2DC]">
-                <span>Google Sign-In</span>
-                <span className="font-medium text-[#18181B]">
-                  {profile.authProviders.includes('google.com') ? 'Linked' : 'Not linked'}
-                </span>
-              </div>
-              <div className="flex items-center justify-between py-1.5 border-b border-[#E5E2DC]">
-                <span>Email / Mobile + Password</span>
+                <span>Email + Password</span>
                 <span className="font-medium text-[#15803D]">
                   {profile.hasPassword ? 'Enabled' : 'Not configured'}
                 </span>

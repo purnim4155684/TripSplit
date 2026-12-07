@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   onAuthStateChanged,
-  signInWithPopup,
   signOut,
   updateProfile,
   type User,
@@ -17,8 +16,7 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import { auth, googleProvider } from './lib/firebase';
-import { updateServerVerifiedPhone } from './lib/authApi';
+import { auth } from './lib/firebase';
 import {
   createCloudExpense,
   createCloudTrip,
@@ -150,8 +148,7 @@ export default function App() {
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [profileLoaded, setProfileLoaded] = useState(false);
   const [userActivities, setUserActivities] = useState<UserActivity[]>([]);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [signingIn, setSigningIn] = useState(false);
+  const [authError] = useState<string | null>(null);
 
   const [cloudTrips, setCloudTrips] = useState<Trip[]>([]);
   const [tripsLoaded, setTripsLoaded] = useState(false);
@@ -271,7 +268,7 @@ export default function App() {
     [user],
   );
 
-  // Enforce mandatory Post-Google Onboarding (all required fields + Password setup) before Dashboard access
+  // Enforce mandatory profile completion before Dashboard access if any required details are missing
   const needsOnboarding = useMemo(() => {
     if (!user || !profileLoaded) return false;
     return requiresAccountOnboarding(userProfile, userProviderIds);
@@ -483,36 +480,10 @@ export default function App() {
     });
   }
 
-  async function handleGoogleSignIn() {
-    setAuthError(null);
-    setCloudError(null);
-    setSigningIn(true);
-    try {
-      await signInWithPopup(auth, googleProvider);
-      setDemoMode(false);
-    } catch (err) {
-      const code =
-        typeof err === 'object' && err !== null && 'code' in err
-          ? String((err as { code?: unknown }).code ?? '')
-          : '';
-      if (code === 'auth/popup-blocked') {
-        setAuthError(
-          'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.',
-        );
-      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setAuthError('Sign-in was cancelled before completing. Click Continue with Google to try again.');
-      } else if (code === 'auth/unauthorized-domain') {
-        setAuthError(
-          `This domain (${window.location.hostname}) is not authorized in Firebase Auth settings.`,
-        );
-      } else if (code === 'auth/network-request-failed') {
-        setAuthError('Network error while contacting Google Sign-In. Please check your connection and retry.');
-      } else {
-        setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
-      }
-    } finally {
-      setSigningIn(false);
-    }
+  function handleGoToEmailSignIn() {
+    setCreateTripOpen(false);
+    setJoinTripOpen(false);
+    setDemoMode(false);
   }
 
   async function handleSignOut() {
@@ -577,15 +548,6 @@ export default function App() {
 
     if (!user) return;
     setCloudError(null);
-
-    // Sync updated 10-digit mobile number to server auth registry for Mobile + Password sign-in
-    if (input.phone && input.phone !== (userProfile?.phone ?? null)) {
-      const idToken = await user.getIdToken(true);
-      await updateServerVerifiedPhone(idToken, {
-        displayName: input.displayName,
-        phone: input.phone,
-      });
-    }
 
     if (input.displayName.trim() !== (user.displayName ?? '')) {
       await updateProfile(user, { displayName: input.displayName.trim() });
@@ -1141,30 +1103,26 @@ export default function App() {
     );
   }
 
-  // 2. Mandatory Post-Google First-Time Registration Gate (All fields + Password required)
+  // 2. Mandatory Profile Completion Gate (if a returning user is missing required profile fields)
   if (user && profileLoaded && needsOnboarding) {
     return (
       <AuthScreen
-        mode="google-onboarding"
+        mode="complete-profile"
         onboardingUser={user}
         authError={authError}
-        signingInGoogle={signingIn}
-        onGoogleSignIn={handleGoogleSignIn}
         onOnboardingComplete={() => setActiveTab('dashboard')}
         onSignOutOnboarding={handleSignOut}
       />
     );
   }
 
-  // 3. Welcome & Sign-In / Registration Screen
+  // 3. Email Sign-In / Registration Screen
   if (!user && !demoMode) {
     return (
       <AuthScreen
         mode="auth"
         initialJoinCode={initialJoinCode}
         authError={authError}
-        signingInGoogle={signingIn}
-        onGoogleSignIn={handleGoogleSignIn}
         onOnboardingComplete={() => setActiveTab('dashboard')}
       />
     );
@@ -1541,7 +1499,7 @@ export default function App() {
         isOpen={createTripOpen}
         isSignedIn={Boolean(user) || isDemoActive}
         onClose={() => setCreateTripOpen(false)}
-        onSignIn={handleGoogleSignIn}
+        onSignIn={handleGoToEmailSignIn}
         onCreateTrip={handleCreateTrip}
       />
 
@@ -1550,7 +1508,7 @@ export default function App() {
         initialCode={initialJoinCode}
         isSignedIn={Boolean(user) || isDemoActive}
         onClose={() => setJoinTripOpen(false)}
-        onSignIn={handleGoogleSignIn}
+        onSignIn={handleGoToEmailSignIn}
         onJoinTrip={handleJoinTrip}
       />
     </div>

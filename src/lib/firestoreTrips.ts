@@ -219,24 +219,18 @@ export async function completeUserRegistrationProfile(
     emergencyContact: string;
     paymentHandle: string;
     authProviders: string[];
-    isPostGoogleOnboarding: boolean;
+    isProfileCompletion?: boolean;
   },
 ): Promise<void> {
   const ref = doc(db, 'users', user.uid);
   const cleanName = input.displayName.trim().slice(0, 80) || getActorName(user);
   const email = user.email ? user.email.toLowerCase().slice(0, 160) : null;
   const cleanPhone = input.phone.trim();
-  const cleanEmergency = input.emergencyContact.trim().slice(0, 120);
-  const cleanPayment = input.paymentHandle.trim().slice(0, 80);
+  const cleanEmergency = input.emergencyContact.trim().slice(0, 120) || null;
+  const cleanPayment = input.paymentHandle.trim().slice(0, 80) || null;
 
   if (!isValidPhone10(cleanPhone)) {
     throw new Error('Phone number must be exactly 10 digits.');
-  }
-  if (!cleanEmergency) {
-    throw new Error('Emergency contact is required.');
-  }
-  if (!cleanPayment) {
-    throw new Error('Payment / UPI handle is required.');
   }
 
   try {
@@ -290,9 +284,9 @@ export async function completeUserRegistrationProfile(
     batch.set(
       doc(db, 'users', user.uid, 'activities', makeId('act')),
       buildUserActivityDoc(
-        input.isPostGoogleOnboarding ? 'account_onboarding_completed' : 'account_registered',
-        input.isPostGoogleOnboarding
-          ? `Completed Google account setup with mobile ${cleanPhone}, contact details, and password login.`
+        input.isProfileCompletion ? 'account_onboarding_completed' : 'account_registered',
+        input.isProfileCompletion
+          ? `Completed account profile setup with mobile ${cleanPhone} and payment details.`
           : `Registered new TripSplit account (${email ?? cleanPhone}) with mobile ${cleanPhone}.`,
       ),
     );
