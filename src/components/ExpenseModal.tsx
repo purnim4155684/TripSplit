@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
 import type {
   CurrencyCode,
@@ -90,9 +90,24 @@ export function ExpenseModal({
     return map;
   }, [members, occurredIso]);
 
-  // Reset or populate form when opened
+  // Reset or populate form ONLY when modal transitions from closed -> open (or switches target expense)
+  // so incoming real-time Firestore updates never wipe out a user's in-progress inputs.
+  const wasOpenRef = useRef(false);
+  const lastInitialExpenseIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isOpen) {
+      wasOpenRef.current = false;
+      lastInitialExpenseIdRef.current = null;
+      return;
+    }
+
+    const nextInitialId = initialExpense?.id ?? null;
+    if (wasOpenRef.current && lastInitialExpenseIdRef.current === nextInitialId) {
+      return;
+    }
+    wasOpenRef.current = true;
+    lastInitialExpenseIdRef.current = nextInitialId;
     setSubmitError(null);
 
     if (initialExpense) {

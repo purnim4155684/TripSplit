@@ -24,6 +24,7 @@ import {
   deleteCloudSettlement,
   deleteCloudTripFromDashboard,
   ensureUserProfile,
+  fetchTripCollectionNow,
   joinCloudTripByCode,
   leaveCloudTrip,
   recordCloudSettlement,
@@ -42,6 +43,12 @@ import {
   updateMyAccountProfile,
 } from './lib/firestoreTrips';
 import {
+  publishTripLiveUpdate,
+  subscribeTripLiveEvents,
+  type TripSyncScope,
+} from './lib/liveSync';
+import {
+  DEMO_STORAGE_KEY,
   DEMO_USER_UID,
   loadDemoWorkspace,
   saveDemoWorkspace,
@@ -175,12 +182,33 @@ export default function App() {
   const [initialJoinCode, setInitialJoinCode] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
 
-  // Persist demo workspace edits across page reloads
+  // Persist demo workspace edits across page reloads & sync live across open tabs
   useEffect(() => {
-    if (demoMode) {
-      saveDemoWorkspace(demoWorkspace);
-    }
+    if (!demoMode) return;
+    saveDemoWorkspace(demoWorkspace);
   }, [demoMode, demoWorkspace]);
+
+  useEffect(() => {
+    if (!demoMode) return;
+    function handleStorageSync(e: StorageEvent) {
+      if (e.key === DEMO_STORAGE_KEY && e.newValue) {
+        try {
+          setDemoWorkspace(JSON.parse(e.newValue) as DemoWorkspaceState);
+        } catch {
+          // ignore malformed payload
+        }
+      }
+      if (e.key === DEMO_PROFILE_STORAGE_KEY && e.newValue) {
+        try {
+          setDemoProfile(JSON.parse(e.newValue) as UserProfile);
+        } catch {
+          // ignore malformed payload
+        }
+      }
+    }
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, [demoMode]);
 
   useEffect(() => {
     if (demoMode) {
@@ -312,6 +340,7 @@ export default function App() {
   );
 
   // Subscribe to selected trip's members, stops, expenses, and settlements in Firestore
+  // + real-time SSE / BroadcastChannel / tab-resume reconciliation so changes appear without refreshing
   useEffect(() => {
     if (!authReady || !user || needsOnboarding || !confirmedSelectedTripId) {
       setCloudMembers([]);
@@ -320,14 +349,43 @@ export default function App() {
       setCloudSettlements([]);
       return;
     }
-    const unsub = subscribeTripDetails(confirmedSelectedTripId, {
+
+    const tripId = confirmedSelectedTripId;
+    const syncCallbacks = {
       onMembers: setCloudMembers,
       onStops: setCloudStops,
       onExpenses: setCloudExpenses,
       onSettlements: setCloudSettlements,
+    };
+
+    const unsubFirestore = subscribeTripDetails(tripId, {
+      ...syncCallbacks,
       onError: (err) => setCloudError(err.message),
     });
-    return () => unsub();
+
+    const unsubLive = subscribeTripLiveEvents(tripId, (scope) => {
+      void fetchTripCollectionNow(tripId, scope, syncCallbacks);
+    });
+
+    function handleResumeSync() {
+      if (document.visibilityState === 'visible') {
+        void fetchTripCollectionNow(tripId, 'all', syncCallbacks);
+      }
+    }
+
+    function handleOnlineSync() {
+      void fetchTripCollectionNow(tripId, 'all', syncCallbacks);
+    }
+
+    document.addEventListener('visibilitychange', handleResumeSync);
+    window.addEventListener('online', handleOnlineSync);
+
+    return () => {
+      unsubFirestore();
+      unsubLive();
+      document.removeEventListener('visibilitychange', handleResumeSync);
+      window.removeEventListener('online', handleOnlineSync);
+    };
   }, [authReady, user, needsOnboarding, confirmedSelectedTripId]);
 
   const isDemoActive = !user && demoMode;
@@ -484,6 +542,15 @@ export default function App() {
     setCreateTripOpen(false);
     setJoinTripOpen(false);
     setDemoMode(false);
+  }
+
+  async function notifyTripChange(tripId: string, scope: TripSyncScope) {
+    try {
+      const idToken = user ? await user.getIdToken() : null;
+      await publishTripLiveUpdate(tripId, scope, idToken);
+    } catch {
+      // Non-fatal: Firestore onSnapshot still syncs independently
+    }
   }
 
   async function handleSignOut() {
@@ -711,12 +778,13 @@ export default function App() {
     }
     if (!user) return;
     await updateCloudTripSettings(activeTrip.id, user, patch, userProfile);
+    void notifyTripChange(activeTrip.id, 'trip');
   }
 
   async function handleUpdateStops(nextStops: RouteStop[], removedIds: string[] = []) {
     if (!activeTrip || !isTripEditable) return;
+    const normalized = normalizeStopSequence(nextStops);
     if (isDemoActive) {
-      const normalized = normalizeStopSequence(nextStops);
       mutateDemoBundle(
         (b) => ({ ...b, stops: normalized }),
         {
@@ -727,7 +795,15 @@ export default function App() {
       return;
     }
     if (!user) return;
-    await syncCloudStops(activeTrip.id, user, nextStops, removedIds, userProfile);
+    const previousStops = cloudStops;
+    setCloudStops(normalized);
+    try {
+      await syncCloudStops(activeTrip.id, user, normalized, removedIds, userProfile);
+      void notifyTripChange(activeTrip.id, 'stops');
+    } catch (err) {
+      setCloudStops(previousStops);
+      throw err;
+    }
   }
 
   async function handleUpdateSingleStop(
@@ -760,7 +836,15 @@ export default function App() {
       return;
     }
     if (!user) return;
-    await updateCloudStop(activeTrip.id, user, stopId, stopName, patch, userProfile);
+    const previousStops = cloudStops;
+    setCloudStops((prev) => prev.map((s) => (s.id === stopId ? { ...s, ...patch } : s)));
+    try {
+      await updateCloudStop(activeTrip.id, user, stopId, stopName, patch, userProfile);
+      void notifyTripChange(activeTrip.id, 'stops');
+    } catch (err) {
+      setCloudStops(previousStops);
+      throw err;
+    }
   }
 
   async function handleSubmitExpense(
@@ -803,17 +887,54 @@ export default function App() {
     }
 
     if (!user) return;
+    const previousExpenses = cloudExpenses;
     if (editingExpenseId) {
-      await updateCloudExpense(
-        activeTrip.id,
-        user,
-        editingExpenseId,
-        expenseInput,
-        formatted,
-        userProfile,
+      setCloudExpenses((prev) =>
+        prev
+          .map((e) => (e.id === editingExpenseId ? { ...e, ...expenseInput } : e))
+          .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)),
       );
+      try {
+        await updateCloudExpense(
+          activeTrip.id,
+          user,
+          editingExpenseId,
+          expenseInput,
+          formatted,
+          userProfile,
+        );
+        void notifyTripChange(activeTrip.id, 'expenses');
+      } catch (err) {
+        setCloudExpenses(previousExpenses);
+        throw err;
+      }
     } else {
-      await createCloudExpense(activeTrip.id, user, expenseInput, formatted, userProfile);
+      const optimisticId = `exp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      const optimisticExpense: Expense = {
+        ...expenseInput,
+        id: optimisticId,
+        createdByUid: user.uid,
+        createdAt: new Date().toISOString(),
+      };
+      setCloudExpenses((prev) =>
+        [optimisticExpense, ...prev.filter((e) => e.id !== optimisticId)].sort((a, b) =>
+          b.occurredAt.localeCompare(a.occurredAt),
+        ),
+      );
+      try {
+        await createCloudExpense(
+          activeTrip.id,
+          user,
+          expenseInput,
+          formatted,
+          userProfile,
+          optimisticId,
+        );
+        void notifyTripChange(activeTrip.id, 'expenses');
+      } catch (err) {
+        setCloudExpenses(previousExpenses);
+        throw err;
+      }
     }
   }
 
@@ -831,7 +952,15 @@ export default function App() {
       return;
     }
     if (!user) return;
-    await deleteCloudExpense(activeTrip.id, user, expenseId, exp?.title ?? 'Expense', userProfile);
+    const previousExpenses = cloudExpenses;
+    setCloudExpenses((prev) => prev.filter((e) => e.id !== expenseId));
+    try {
+      await deleteCloudExpense(activeTrip.id, user, expenseId, exp?.title ?? 'Expense', userProfile);
+      void notifyTripChange(activeTrip.id, 'expenses');
+    } catch (err) {
+      setCloudExpenses(previousExpenses);
+      throw err;
+    }
   }
 
   async function handleUpdateMemberRole(
@@ -1029,6 +1158,7 @@ export default function App() {
     }
     if (!user) return;
     await recordCloudSettlement(activeTrip.id, user, input, label, userProfile);
+    void notifyTripChange(activeTrip.id, 'settlements');
   }
 
   async function handleDeleteSettlement(settlementId: string) {
@@ -1054,7 +1184,15 @@ export default function App() {
       return;
     }
     if (!user) return;
-    await deleteCloudSettlement(activeTrip.id, user, settlementId, label, userProfile);
+    const previousSettlements = cloudSettlements;
+    setCloudSettlements((prev) => prev.filter((s) => s.id !== settlementId));
+    try {
+      await deleteCloudSettlement(activeTrip.id, user, settlementId, label, userProfile);
+      void notifyTripChange(activeTrip.id, 'settlements');
+    } catch (err) {
+      setCloudSettlements(previousSettlements);
+      throw err;
+    }
   }
 
   async function handleToggleTripStatus(nextStatus: TripStatus) {
@@ -1078,6 +1216,7 @@ export default function App() {
     }
     if (!user) return;
     await updateCloudTripStatus(activeTrip.id, user, nextStatus, userProfile);
+    void notifyTripChange(activeTrip.id, 'trip');
   }
 
   function handleCopyInviteLink() {
@@ -1464,7 +1603,6 @@ export default function App() {
             members={activeMembers}
             currentUserMemberId={currentActorMember?.id ?? activeMembers[0]?.id ?? ''}
             isCurrentUserAdmin={isCurrentUserAdmin}
-            defaultDateIso={new Date().toISOString()}
             initialExpense={editingExpense}
             onClose={() => {
               setExpenseModalOpen(false);

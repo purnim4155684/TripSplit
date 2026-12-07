@@ -4,6 +4,7 @@ import {
   collection,
   doc,
   getDoc,
+  getDocs,
   limit,
   onSnapshot,
   orderBy,
@@ -13,6 +14,8 @@ import {
   Timestamp,
   where,
   writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
@@ -521,6 +524,130 @@ export function subscribeUserTrips(
   );
 }
 
+function mapMemberDoc(d: QueryDocumentSnapshot<DocumentData>): TripMember {
+  const data = d.data();
+  return {
+    id: d.id,
+    uid: String(data.uid ?? d.id),
+    displayName: String(data.displayName ?? 'Member'),
+    email: typeof data.email === 'string' ? data.email : null,
+    phone: typeof data.phone === 'string' ? data.phone : null,
+    emergencyContact: typeof data.emergencyContact === 'string' ? data.emergencyContact : null,
+    paymentHandle: typeof data.paymentHandle === 'string' ? data.paymentHandle : null,
+    role: (data.role ?? 'member') as MemberRole,
+    status: (data.status ?? 'active') as MemberStatus,
+    joinedAt: String(data.joinedAt ?? new Date().toISOString()),
+    leftAt: data.leftAt ? String(data.leftAt) : null,
+  };
+}
+
+function mapStopDoc(d: QueryDocumentSnapshot<DocumentData>): RouteStop {
+  const data = d.data();
+  return {
+    id: d.id,
+    name: String(data.name ?? ''),
+    type: (data.type ?? 'stop') as RouteStop['type'],
+    order: Number(data.order ?? 0),
+    arrivalAt: String(data.arrivalAt ?? ''),
+    departureAt: String(data.departureAt ?? ''),
+    durationLabel: String(data.durationLabel ?? ''),
+    travelModeFromPrev: (data.travelModeFromPrev ?? null) as RouteStop['travelModeFromPrev'],
+    notes: String(data.notes ?? ''),
+    lat: typeof data.lat === 'number' ? data.lat : null,
+    lng: typeof data.lng === 'number' ? data.lng : null,
+  };
+}
+
+function mapExpenseDoc(d: QueryDocumentSnapshot<DocumentData>): Expense {
+  const data = d.data();
+  return {
+    id: d.id,
+    title: String(data.title ?? ''),
+    amountMinor: Number(data.amountMinor ?? 0),
+    category: (data.category ?? 'other') as Expense['category'],
+    occurredAt: String(data.occurredAt ?? ''),
+    paidByMemberId: String(data.paidByMemberId ?? ''),
+    splitType: (data.splitType ?? 'equal') as Expense['splitType'],
+    shares: Array.isArray(data.shares) ? data.shares : [],
+    isFixedAdvance: Boolean(data.isFixedAdvance),
+    adminOverrideMemberIds: Array.isArray(data.adminOverrideMemberIds)
+      ? data.adminOverrideMemberIds
+      : [],
+    createdByUid: String(data.createdByUid ?? ''),
+    createdAt: toIsoString(data.createdAt),
+    notes: typeof data.notes === 'string' ? data.notes : undefined,
+  };
+}
+
+function mapSettlementDoc(d: QueryDocumentSnapshot<DocumentData>): SettlementRecord {
+  const data = d.data();
+  return {
+    id: d.id,
+    fromMemberId: String(data.fromMemberId ?? ''),
+    toMemberId: String(data.toMemberId ?? ''),
+    amountMinor: Number(data.amountMinor ?? 0),
+    occurredAt: String(data.occurredAt ?? ''),
+    notes: typeof data.notes === 'string' ? data.notes : null,
+    createdByUid: String(data.createdByUid ?? ''),
+    createdAt: toIsoString(data.createdAt),
+  };
+}
+
+export async function fetchTripCollectionNow(
+  tripId: string,
+  scope: 'expenses' | 'stops' | 'settlements' | 'members' | 'trip' | 'all',
+  callbacks: {
+    onMembers?: (members: TripMember[]) => void;
+    onStops?: (stops: RouteStop[]) => void;
+    onExpenses?: (expenses: Expense[]) => void;
+    onSettlements?: (settlements: SettlementRecord[]) => void;
+  },
+): Promise<void> {
+  const tasks: Promise<void>[] = [];
+
+  if ((scope === 'members' || scope === 'all' || scope === 'trip') && callbacks.onMembers) {
+    tasks.push(
+      getDocs(query(collection(db, 'trips', tripId, 'members'), limit(40))).then((snap) => {
+        const members = snap.docs.map(mapMemberDoc);
+        members.sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
+        callbacks.onMembers?.(members);
+      }),
+    );
+  }
+
+  if ((scope === 'stops' || scope === 'all' || scope === 'trip') && callbacks.onStops) {
+    tasks.push(
+      getDocs(query(collection(db, 'trips', tripId, 'stops'), limit(100))).then((snap) => {
+        const stops = snap.docs.map(mapStopDoc);
+        stops.sort((a, b) => a.order - b.order);
+        callbacks.onStops?.(stops);
+      }),
+    );
+  }
+
+  if ((scope === 'expenses' || scope === 'all' || scope === 'trip') && callbacks.onExpenses) {
+    tasks.push(
+      getDocs(query(collection(db, 'trips', tripId, 'expenses'), limit(200))).then((snap) => {
+        const expenses = snap.docs.map(mapExpenseDoc);
+        expenses.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+        callbacks.onExpenses?.(expenses);
+      }),
+    );
+  }
+
+  if ((scope === 'settlements' || scope === 'all' || scope === 'trip') && callbacks.onSettlements) {
+    tasks.push(
+      getDocs(query(collection(db, 'trips', tripId, 'settlements'), limit(150))).then((snap) => {
+        const settlements = snap.docs.map(mapSettlementDoc);
+        settlements.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+        callbacks.onSettlements?.(settlements);
+      }),
+    );
+  }
+
+  await Promise.allSettled(tasks);
+}
+
 export function subscribeTripDetails(
   tripId: string,
   callbacks: {
@@ -532,164 +659,136 @@ export function subscribeTripDetails(
     onError: (err: Error) => void;
   },
 ): Unsubscribe {
+  // Use index-free collection queries + client-side sort so Firestore Enterprise real-time streams never stall
   const membersQ = query(collection(db, 'trips', tripId, 'members'), limit(40));
-  const stopsQ = query(collection(db, 'trips', tripId, 'stops'), orderBy('order', 'asc'), limit(100));
-  const expensesQ = query(collection(db, 'trips', tripId, 'expenses'), orderBy('occurredAt', 'desc'), limit(200));
-  const settlementsQ = query(collection(db, 'trips', tripId, 'settlements'), orderBy('occurredAt', 'desc'), limit(150));
+  const stopsQ = query(collection(db, 'trips', tripId, 'stops'), limit(100));
+  const expensesQ = query(collection(db, 'trips', tripId, 'expenses'), limit(200));
+  const settlementsQ = query(collection(db, 'trips', tripId, 'settlements'), limit(150));
   const logsQ = query(collection(db, 'trips', tripId, 'logs'), orderBy('createdAt', 'desc'), limit(150));
 
-  const unsubMembers = onSnapshot(
-    membersQ,
-    (snap) => {
-      const members: TripMember[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          uid: String(data.uid ?? d.id),
-          displayName: String(data.displayName ?? 'Member'),
-          email: typeof data.email === 'string' ? data.email : null,
-          phone: typeof data.phone === 'string' ? data.phone : null,
-          emergencyContact: typeof data.emergencyContact === 'string' ? data.emergencyContact : null,
-          paymentHandle: typeof data.paymentHandle === 'string' ? data.paymentHandle : null,
-          role: (data.role ?? 'member') as MemberRole,
-          status: (data.status ?? 'active') as MemberStatus,
-          joinedAt: String(data.joinedAt ?? new Date().toISOString()),
-          leftAt: data.leftAt ? String(data.leftAt) : null,
-        };
+  let disposed = false;
+  const retryTimers = new Set<ReturnType<typeof setTimeout>>();
+
+  function attachResilientListener(
+    path: string,
+    subscribeFn: (onErr: (error: unknown) => void) => Unsubscribe,
+  ): () => void {
+    let activeUnsub: Unsubscribe | null = null;
+    let attempt = 0;
+
+    function start() {
+      if (disposed) return;
+      activeUnsub = subscribeFn((error) => {
+        activeUnsub = null;
+        if (disposed) return;
+        const msg = error instanceof Error ? error.message : String(error);
+        const isPermDenied = msg.toLowerCase().includes('permission-denied') || msg.toLowerCase().includes('insufficient permissions');
+
+        // Auto-recover from transient stream drops/timeouts so real-time updates never die until refresh
+        if (!isPermDenied && attempt < 6) {
+          const delayMs = Math.min(1000 * 2 ** attempt, 15000);
+          attempt += 1;
+          const timer = setTimeout(() => {
+            retryTimers.delete(timer);
+            start();
+          }, delayMs);
+          retryTimers.add(timer);
+          return;
+        }
+
+        try {
+          handleFirestoreError(error, OperationType.LIST, path);
+        } catch (wrapped) {
+          callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+        }
       });
-      members.sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
-      callbacks.onMembers(members);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, `trips/${tripId}/members`);
-      } catch (wrapped) {
-        callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    },
+    }
+
+    start();
+    return () => {
+      activeUnsub?.();
+      activeUnsub = null;
+    };
+  }
+
+  const unsubMembers = attachResilientListener(`trips/${tripId}/members`, (onErr) =>
+    onSnapshot(
+      membersQ,
+      (snap) => {
+        const members = snap.docs.map(mapMemberDoc);
+        members.sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
+        callbacks.onMembers(members);
+      },
+      onErr,
+    ),
   );
 
-  const unsubStops = onSnapshot(
-    stopsQ,
-    (snap) => {
-      const stops: RouteStop[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          name: String(data.name ?? ''),
-          type: (data.type ?? 'stop') as RouteStop['type'],
-          order: Number(data.order ?? 0),
-          arrivalAt: String(data.arrivalAt ?? ''),
-          departureAt: String(data.departureAt ?? ''),
-          durationLabel: String(data.durationLabel ?? ''),
-          travelModeFromPrev: (data.travelModeFromPrev ?? null) as RouteStop['travelModeFromPrev'],
-          notes: String(data.notes ?? ''),
-          lat: typeof data.lat === 'number' ? data.lat : null,
-          lng: typeof data.lng === 'number' ? data.lng : null,
-        };
-      });
-      stops.sort((a, b) => a.order - b.order);
-      callbacks.onStops(stops);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, `trips/${tripId}/stops`);
-      } catch (wrapped) {
-        callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    },
+  const unsubStops = attachResilientListener(`trips/${tripId}/stops`, (onErr) =>
+    onSnapshot(
+      stopsQ,
+      (snap) => {
+        const stops = snap.docs.map(mapStopDoc);
+        stops.sort((a, b) => a.order - b.order);
+        callbacks.onStops(stops);
+      },
+      onErr,
+    ),
   );
 
-  const unsubExpenses = onSnapshot(
-    expensesQ,
-    (snap) => {
-      const expenses: Expense[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          title: String(data.title ?? ''),
-          amountMinor: Number(data.amountMinor ?? 0),
-          category: (data.category ?? 'other') as Expense['category'],
-          occurredAt: String(data.occurredAt ?? ''),
-          paidByMemberId: String(data.paidByMemberId ?? ''),
-          splitType: (data.splitType ?? 'equal') as Expense['splitType'],
-          shares: Array.isArray(data.shares) ? data.shares : [],
-          isFixedAdvance: Boolean(data.isFixedAdvance),
-          adminOverrideMemberIds: Array.isArray(data.adminOverrideMemberIds)
-            ? data.adminOverrideMemberIds
-            : [],
-          createdByUid: String(data.createdByUid ?? ''),
-          createdAt: toIsoString(data.createdAt),
-          notes: typeof data.notes === 'string' ? data.notes : undefined,
-        };
-      });
-      callbacks.onExpenses(expenses);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, `trips/${tripId}/expenses`);
-      } catch (wrapped) {
-        callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    },
+  const unsubExpenses = attachResilientListener(`trips/${tripId}/expenses`, (onErr) =>
+    onSnapshot(
+      expensesQ,
+      (snap) => {
+        const expenses = snap.docs.map(mapExpenseDoc);
+        expenses.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+        callbacks.onExpenses(expenses);
+      },
+      onErr,
+    ),
   );
 
-  const unsubSettlements = onSnapshot(
-    settlementsQ,
-    (snap) => {
-      const settlements: SettlementRecord[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          fromMemberId: String(data.fromMemberId ?? ''),
-          toMemberId: String(data.toMemberId ?? ''),
-          amountMinor: Number(data.amountMinor ?? 0),
-          occurredAt: String(data.occurredAt ?? ''),
-          notes: typeof data.notes === 'string' ? data.notes : null,
-          createdByUid: String(data.createdByUid ?? ''),
-          createdAt: toIsoString(data.createdAt),
-        };
-      });
-      callbacks.onSettlements(settlements);
-    },
-    (error) => {
-      try {
-        handleFirestoreError(error, OperationType.LIST, `trips/${tripId}/settlements`);
-      } catch (wrapped) {
-        callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-      }
-    },
+  const unsubSettlements = attachResilientListener(`trips/${tripId}/settlements`, (onErr) =>
+    onSnapshot(
+      settlementsQ,
+      (snap) => {
+        const settlements = snap.docs.map(mapSettlementDoc);
+        settlements.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
+        callbacks.onSettlements(settlements);
+      },
+      onErr,
+    ),
   );
 
   const unsubLogs = callbacks.onLogs
-    ? onSnapshot(
-        logsQ,
-        (snap) => {
-          const logs: TripLog[] = snap.docs.map((d) => {
-            const data = d.data();
-            return {
-              id: d.id,
-              action: (data.action ?? 'trip_created') as TripLogAction,
-              actorUid: String(data.actorUid ?? ''),
-              actorName: String(data.actorName ?? 'Traveler'),
-              summary: String(data.summary ?? ''),
-              targetMemberId: data.targetMemberId ? String(data.targetMemberId) : null,
-              createdAt: toIsoString(data.createdAt),
-            };
-          });
-          callbacks.onLogs?.(logs);
-        },
-        (error) => {
-          try {
-            handleFirestoreError(error, OperationType.LIST, `trips/${tripId}/logs`);
-          } catch (wrapped) {
-            callbacks.onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
-          }
-        },
+    ? attachResilientListener(`trips/${tripId}/logs`, (onErr) =>
+        onSnapshot(
+          logsQ,
+          (snap) => {
+            const logs: TripLog[] = snap.docs.map((d) => {
+              const data = d.data();
+              return {
+                id: d.id,
+                action: (data.action ?? 'trip_created') as TripLogAction,
+                actorUid: String(data.actorUid ?? ''),
+                actorName: String(data.actorName ?? 'Traveler'),
+                summary: String(data.summary ?? ''),
+                targetMemberId: data.targetMemberId ? String(data.targetMemberId) : null,
+                createdAt: toIsoString(data.createdAt),
+              };
+            });
+            callbacks.onLogs?.(logs);
+          },
+          onErr,
+        ),
       )
     : () => {};
 
   return () => {
+    disposed = true;
+    for (const timer of retryTimers) {
+      clearTimeout(timer);
+    }
+    retryTimers.clear();
     unsubMembers();
     unsubStops();
     unsubExpenses();
@@ -1253,8 +1352,9 @@ export async function createCloudExpense(
   expense: Omit<Expense, 'id' | 'createdByUid' | 'createdAt'>,
   formattedAmount: string,
   profile?: UserProfile | null,
-): Promise<void> {
-  const expenseId = makeId('exp');
+  providedExpenseId?: string,
+): Promise<string> {
+  const expenseId = providedExpenseId || makeId('exp');
   try {
     const batch = writeBatch(db);
     batch.set(doc(db, 'trips', tripId, 'expenses', expenseId), {
@@ -1281,6 +1381,7 @@ export async function createCloudExpense(
       buildUserActivityDoc('expense_added', summary, tripId),
     );
     await batch.commit();
+    return expenseId;
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `trips/${tripId}/expenses/${expenseId}`);
   }
