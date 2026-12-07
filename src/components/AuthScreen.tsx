@@ -9,28 +9,20 @@ import {
   type User,
 } from 'firebase/auth';
 import {
-  CheckCircle2,
+  CreditCard,
   Eye,
   EyeOff,
   KeyRound,
-  Lock,
   LogIn,
   LogOut,
   Mail,
   Phone,
+  ShieldAlert,
   ShieldCheck,
-  Smartphone,
   UserPlus,
 } from 'lucide-react';
 import { auth, googleProvider } from '../lib/firebase';
-import {
-  loginWithPhoneOtp,
-  registerServerCredentials,
-  resolvePhonePasswordLogin,
-  sendPhoneOtp,
-  verifyPhoneOtp,
-  type VerifiedOtpAccountSummary,
-} from '../lib/authApi';
+import { registerServerCredentials, resolvePhonePasswordLogin } from '../lib/authApi';
 import { completeUserRegistrationProfile } from '../lib/firestoreTrips';
 import {
   isValidEmail,
@@ -48,12 +40,10 @@ interface AuthScreenProps {
   signingInGoogle: boolean;
   onGoogleSignIn: () => Promise<void>;
   onOnboardingComplete: () => void;
-  onOtpSessionSuccess: (account: VerifiedOtpAccountSummary) => void;
   onSignOutOnboarding?: () => Promise<void>;
 }
 
 type AuthTab = 'login' | 'register';
-type LoginMethod = 'password' | 'otp';
 
 function formatFirebaseAuthError(err: unknown): string {
   const code =
@@ -77,7 +67,7 @@ function formatFirebaseAuthError(err: unknown): string {
     case 'auth/network-request-failed':
       return 'Network error while connecting to authentication service. Check your connection.';
     case 'auth/provider-already-linked':
-      return 'Password login is already linked to this account.';
+      return 'Password sign-in is already linked to your account.';
     default:
       return err instanceof Error ? err.message : 'Authentication failed. Please try again.';
   }
@@ -91,128 +81,69 @@ export function AuthScreen({
   signingInGoogle,
   onGoogleSignIn,
   onOnboardingComplete,
-  onOtpSessionSuccess,
   onSignOutOnboarding,
 }: AuthScreenProps) {
   const [activeTab, setActiveTab] = useState<AuthTab>('login');
-  const [loginMethod, setLoginMethod] = useState<LoginMethod>('password');
 
-  // Login (Email/Phone + Password)
+  // Login (Email or 10-Digit Mobile + Password)
   const [loginIdentifier, setLoginIdentifier] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [showLoginPwd, setShowLoginPwd] = useState(false);
 
-  // Login (Mobile + OTP)
-  const [otpLoginPhone, setOtpLoginPhone] = useState('');
-  const [otpLoginChallengeId, setOtpLoginChallengeId] = useState<string | null>(null);
-  const [otpLoginCode, setOtpLoginCode] = useState('');
-  const [otpLoginPreview, setOtpLoginPreview] = useState<string | null>(null);
-
-  // Register OR Post-Google Onboarding
+  // Register OR Post-Google First-Time Onboarding (ALL fields mandatory)
   const [fullName, setFullName] = useState(onboardingUser?.displayName ?? '');
   const [regEmail, setRegEmail] = useState(onboardingUser?.email ?? '');
+  const [regPhone, setRegPhone] = useState('');
+  const [regEmergencyContact, setRegEmergencyContact] = useState('');
+  const [regPaymentHandle, setRegPaymentHandle] = useState('');
   const [regPassword, setRegPassword] = useState('');
   const [regConfirmPassword, setRegConfirmPassword] = useState('');
   const [showRegPwd, setShowRegPwd] = useState(false);
 
-  const [regPhone, setRegPhone] = useState('');
-  const [regOtpChallengeId, setRegOtpChallengeId] = useState<string | null>(null);
-  const [regOtpInput, setRegOtpInput] = useState('');
-  const [regOtpPreview, setRegOtpPreview] = useState<string | null>(null);
-  const [regPhoneProofToken, setRegPhoneProofToken] = useState<string | null>(null);
-  const [verifiedPhoneNumber, setVerifiedPhoneNumber] = useState<string | null>(null);
-
   // UI feedback
   const [submitting, setSubmitting] = useState(false);
-  const [sendingOtp, setSendingOtp] = useState(false);
-  const [verifyingOtp, setVerifyingOtp] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [localNotice, setLocalNotice] = useState<string | null>(null);
 
   const passwordCheck = validateStrongPassword(regPassword);
 
-  function resetMessages() {
-    setLocalError(null);
-    setLocalNotice(null);
-  }
+  const allRegistrationFieldsFilled =
+    fullName.trim().length > 0 &&
+    isValidEmail(mode === 'google-onboarding' ? (onboardingUser?.email ?? '') : regEmail) &&
+    isValidPhone10(regPhone) &&
+    regEmergencyContact.trim().length > 0 &&
+    regPaymentHandle.trim().length > 0 &&
+    passwordCheck.valid &&
+    regPassword === regConfirmPassword;
 
-  // Send OTP for Registration or Post-Google Onboarding
-  async function handleSendRegOtp() {
-    resetMessages();
-    const digits = normalizePhone10(regPhone);
-    if (!isValidPhone10(digits)) {
-      setLocalError('Phone number must be exactly 10 digits.');
-      return;
-    }
-    setRegPhone(digits);
-    setSendingOtp(true);
-    try {
-      const purpose = mode === 'google-onboarding' ? 'onboarding' : 'register';
-      const resp = await sendPhoneOtp(digits, purpose);
-      setRegOtpChallengeId(resp.challengeId);
-      setRegPhoneProofToken(null);
-      setVerifiedPhoneNumber(null);
-      setRegOtpPreview(resp.previewCode ?? null);
-      setLocalNotice(
-        resp.deliveryChannel === 'sms'
-          ? `A 6-digit OTP has been sent via SMS to ${digits}.`
-          : `Verification OTP generated for ${digits} (valid for 5 minutes).`,
-      );
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to send OTP.');
-    } finally {
-      setSendingOtp(false);
-    }
-  }
-
-  // Verify OTP for Registration or Post-Google Onboarding
-  async function handleVerifyRegOtp() {
-    resetMessages();
-    if (!regOtpChallengeId) {
-      setLocalError('Please request an OTP first.');
-      return;
-    }
-    const digits = normalizePhone10(regPhone);
-    const code = regOtpInput.replace(/\D/g, '');
-    if (code.length !== 6) {
-      setLocalError('Enter the 6-digit numeric OTP.');
-      return;
-    }
-    setVerifyingOtp(true);
-    try {
-      const purpose = mode === 'google-onboarding' ? 'onboarding' : 'register';
-      const resp = await verifyPhoneOtp({
-        challengeId: regOtpChallengeId,
-        phone: digits,
-        purpose,
-        otp: code,
-      });
-      setRegPhoneProofToken(resp.phoneProofToken);
-      setVerifiedPhoneNumber(digits);
-      setRegOtpPreview(null);
-      setLocalNotice(`Mobile number ${digits} verified via OTP.`);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'OTP verification failed.');
-    } finally {
-      setVerifyingOtp(false);
-    }
-  }
-
-  // Submit Registration (Non-Google)
+  // Submit Registration (Non-Google) — all fields strictly mandatory
   async function handleRegisterSubmit(e: FormEvent) {
     e.preventDefault();
-    resetMessages();
+    setLocalError(null);
 
     const cleanName = fullName.trim();
     const cleanEmail = regEmail.trim().toLowerCase();
     const digits = normalizePhone10(regPhone);
+    const cleanEmergency = regEmergencyContact.trim();
+    const cleanPayment = regPaymentHandle.trim();
 
     if (!cleanName) {
-      setLocalError('Please enter your full name.');
+      setLocalError('Full name is required.');
       return;
     }
     if (!isValidEmail(cleanEmail)) {
       setLocalError('Please enter a valid email ID.');
+      return;
+    }
+    if (!isValidPhone10(digits)) {
+      setLocalError('Mobile number must be exactly 10 digits.');
+      return;
+    }
+    if (!cleanEmergency) {
+      setLocalError('Emergency contact is required.');
+      return;
+    }
+    if (!cleanPayment) {
+      setLocalError('Payment / UPI handle is required.');
       return;
     }
     if (!passwordCheck.valid) {
@@ -223,33 +154,26 @@ export function AuthScreen({
       setLocalError('Passwords do not match.');
       return;
     }
-    if (!isValidPhone10(digits)) {
-      setLocalError('Phone number must be exactly 10 digits.');
-      return;
-    }
-    if (!regPhoneProofToken || verifiedPhoneNumber !== digits) {
-      setLocalError('Please verify your 10-digit mobile number with OTP before registering.');
-      return;
-    }
 
     setSubmitting(true);
     try {
       const cred = await createUserWithEmailAndPassword(auth, cleanEmail, regPassword);
       await updateProfile(cred.user, { displayName: cleanName });
-      const idToken = await cred.user.getIdToken(true);
 
+      const idToken = await cred.user.getIdToken(true);
       await registerServerCredentials(idToken, {
         displayName: cleanName,
         phone: digits,
-        phoneProofToken: regPhoneProofToken,
         password: regPassword,
-        authProviders: ['password', 'phone-otp'],
+        authProviders: ['password'],
       });
 
       await completeUserRegistrationProfile(cred.user, {
         displayName: cleanName,
         phone: digits,
-        authProviders: ['password', 'phone-otp'],
+        emergencyContact: cleanEmergency,
+        paymentHandle: cleanPayment,
+        authProviders: ['password'],
         isPostGoogleOnboarding: false,
       });
 
@@ -261,26 +185,36 @@ export function AuthScreen({
     }
   }
 
-  // Submit Post-Google Onboarding (Mandatory 10-digit Mobile OTP + Password Creation)
+  // Submit Post-Google Onboarding — all fields strictly mandatory
   async function handleGoogleOnboardingSubmit(e: FormEvent) {
     e.preventDefault();
-    resetMessages();
+    setLocalError(null);
 
     const currentUser = onboardingUser ?? auth.currentUser;
     if (!currentUser || !currentUser.email) {
-      setLocalError('Google session expired. Please sign in again.');
+      setLocalError('Your Google sign-in session expired. Please sign in again.');
       return;
     }
 
-    const cleanName = fullName.trim() || currentUser.displayName || currentUser.email.split('@')[0];
+    const cleanName = fullName.trim();
     const digits = normalizePhone10(regPhone);
+    const cleanEmergency = regEmergencyContact.trim();
+    const cleanPayment = regPaymentHandle.trim();
 
-    if (!isValidPhone10(digits)) {
-      setLocalError('Phone number must be exactly 10 digits.');
+    if (!cleanName) {
+      setLocalError('Full name is required.');
       return;
     }
-    if (!regPhoneProofToken || verifiedPhoneNumber !== digits) {
-      setLocalError('Please verify your 10-digit mobile number with OTP before continuing.');
+    if (!isValidPhone10(digits)) {
+      setLocalError('Mobile number must be exactly 10 digits.');
+      return;
+    }
+    if (!cleanEmergency) {
+      setLocalError('Emergency contact is required.');
+      return;
+    }
+    if (!cleanPayment) {
+      setLocalError('Payment / UPI handle is required.');
       return;
     }
     if (!passwordCheck.valid) {
@@ -294,8 +228,6 @@ export function AuthScreen({
 
     setSubmitting(true);
     try {
-      // Link Email/Password credential to this Google Firebase account so user can later sign in
-      // using (Email + Password) or (Phone + Password) and land on the exact same account & trips.
       const hasPasswordAlready = currentUser.providerData.some((p) => p.providerId === 'password');
       if (!hasPasswordAlready) {
         const emailCred = EmailAuthProvider.credential(currentUser.email, regPassword);
@@ -304,7 +236,7 @@ export function AuthScreen({
         } catch (linkErr) {
           const code =
             typeof linkErr === 'object' && linkErr !== null && 'code' in linkErr
-              ? String((linkErr as { code?: unknown }).code ?? '')
+              ? String((linkErr as { code?: unknown }).code)
               : '';
           if (code === 'auth/requires-recent-login') {
             await reauthenticateWithPopup(currentUser, googleProvider);
@@ -323,15 +255,16 @@ export function AuthScreen({
       await registerServerCredentials(idToken, {
         displayName: cleanName,
         phone: digits,
-        phoneProofToken: regPhoneProofToken,
         password: regPassword,
-        authProviders: ['google.com', 'password', 'phone-otp'],
+        authProviders: ['google.com', 'password'],
       });
 
       await completeUserRegistrationProfile(currentUser, {
         displayName: cleanName,
         phone: digits,
-        authProviders: ['google.com', 'password', 'phone-otp'],
+        emergencyContact: cleanEmergency,
+        paymentHandle: cleanPayment,
+        authProviders: ['google.com', 'password'],
         isPostGoogleOnboarding: true,
       });
 
@@ -343,10 +276,10 @@ export function AuthScreen({
     }
   }
 
-  // Submit Login (Email OR 10-digit Mobile + Password)
+  // Submit Login (Email OR 10-Digit Mobile + Password)
   async function handlePasswordLogin(e: FormEvent) {
     e.preventDefault();
-    resetMessages();
+    setLocalError(null);
 
     const parsed = parseLoginIdentifier(loginIdentifier);
     if (parsed.type === 'invalid') {
@@ -376,70 +309,9 @@ export function AuthScreen({
     }
   }
 
-  // Send OTP for Mobile + OTP Login
-  async function handleSendLoginOtp() {
-    resetMessages();
-    const digits = normalizePhone10(otpLoginPhone);
-    if (!isValidPhone10(digits)) {
-      setLocalError('Phone number must be exactly 10 digits.');
-      return;
-    }
-    setOtpLoginPhone(digits);
-    setSendingOtp(true);
-    try {
-      const resp = await sendPhoneOtp(digits, 'login');
-      setOtpLoginChallengeId(resp.challengeId);
-      setOtpLoginPreview(resp.previewCode ?? null);
-      setLocalNotice(
-        resp.deliveryChannel === 'sms'
-          ? `Login OTP sent via SMS to ${digits}.`
-          : `Login OTP generated for ${digits} (valid for 5 minutes).`,
-      );
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to send login OTP.');
-    } finally {
-      setSendingOtp(false);
-    }
-  }
-
-  // Verify OTP for Mobile + OTP Login
-  async function handleOtpLoginSubmit(e: FormEvent) {
-    e.preventDefault();
-    resetMessages();
-    const digits = normalizePhone10(otpLoginPhone);
-    if (!isValidPhone10(digits)) {
-      setLocalError('Phone number must be exactly 10 digits.');
-      return;
-    }
-    if (!otpLoginChallengeId) {
-      setLocalError('Click Send OTP first to receive your 6-digit login code.');
-      return;
-    }
-    const code = otpLoginCode.replace(/\D/g, '');
-    if (code.length !== 6) {
-      setLocalError('Enter the 6-digit OTP.');
-      return;
-    }
-
-    setSubmitting(true);
-    try {
-      const resp = await loginWithPhoneOtp({
-        challengeId: otpLoginChallengeId,
-        phone: digits,
-        otp: code,
-      });
-      setOtpLoginPreview(null);
-      onOtpSessionSuccess(resp.account);
-    } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Mobile OTP sign-in failed.');
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
   const displayError = localError || authError;
 
-  // POST-GOOGLE ONBOARDING GATE (Blocks Dashboard until Phone OTP + Password are set)
+  // POST-GOOGLE FIRST-TIME ONBOARDING GATE (All fields mandatory before reaching Dashboard)
   if (mode === 'google-onboarding' && onboardingUser) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col">
@@ -472,13 +344,13 @@ export function AuthScreen({
             <div className="space-y-1.5 border-b border-[#E5E2DC] pb-4">
               <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8]">
                 <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-                <span>One-Time Registration Security Step</span>
+                <span>First-Time Registration · All Fields Mandatory</span>
               </div>
               <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#18181B]">
-                Verify mobile &amp; create your password
+                Complete your profile &amp; set a password
               </h1>
               <p className="text-xs sm:text-sm text-[#57534E]">
-                Before opening your dashboard, verify your 10-digit mobile number with OTP and set a password so you can also sign in later using Email + Password or Mobile + OTP.
+                Fill in all required details and create a password so you can also sign in later using Email or 10-digit Mobile + Password.
               </p>
             </div>
 
@@ -488,25 +360,10 @@ export function AuthScreen({
               </div>
             )}
 
-            {localNotice && (
-              <div role="status" className="p-3 bg-[#15803D]/10 border border-[#15803D]/30 rounded-lg text-xs text-[#15803D]">
-                {localNotice}
-              </div>
-            )}
-
-            {regOtpPreview && (
-              <div className="p-3 bg-[#FAF9F6] border border-[#1D4ED8]/35 rounded-lg text-xs text-[#18181B]">
-                <strong>Preview SMS Code (Dev Mode):</strong>{' '}
-                <span className="font-mono font-semibold text-[#1D4ED8] tracking-widest">
-                  {regOtpPreview}
-                </span>
-              </div>
-            )}
-
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label htmlFor="ob-name" className="block text-xs font-medium text-[#57534E] mb-1">
-                  Full Name
+                  Full Name <span className="text-[#B91C1C]">*</span>
                 </label>
                 <input
                   id="ob-name"
@@ -515,6 +372,7 @@ export function AuthScreen({
                   maxLength={80}
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
+                  placeholder="e.g. Riya Sharma"
                   className="w-full px-3 py-2 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
                 />
               </div>
@@ -531,84 +389,75 @@ export function AuthScreen({
                   className="w-full px-3 py-2 text-sm font-mono bg-[#F4F2EE] text-[#57534E] border border-[#E5E2DC] rounded-lg cursor-not-allowed"
                 />
               </div>
-            </div>
 
-            {/* 10-Digit Phone + OTP Verification */}
-            <div className="p-4 bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <label htmlFor="ob-phone" className="text-xs font-semibold text-[#18181B]">
-                  Step 1 · 10-Digit Mobile Number &amp; OTP Verification
+              <div>
+                <label htmlFor="ob-phone" className="block text-xs font-medium text-[#57534E] mb-1">
+                  10-Digit Mobile Number <span className="text-[#B91C1C]">*</span>
                 </label>
-                {verifiedPhoneNumber && verifiedPhoneNumber === regPhone && (
-                  <span className="inline-flex items-center gap-1 text-xs font-medium text-[#15803D]">
-                    <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    Verified
-                  </span>
-                )}
-              </div>
-
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  id="ob-phone"
-                  type="tel"
-                  inputMode="numeric"
-                  maxLength={10}
-                  required
-                  value={regPhone}
-                  onChange={(e) => {
-                    const digits = normalizePhone10(e.target.value).slice(0, 10);
-                    setRegPhone(digits);
-                    if (digits !== verifiedPhoneNumber) {
-                      setRegPhoneProofToken(null);
-                      setVerifiedPhoneNumber(null);
-                    }
-                  }}
-                  placeholder="Enter 10-digit mobile number"
-                  className="flex-1 px-3 py-2 text-sm font-mono bg-white border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                />
-                <button
-                  type="button"
-                  onClick={handleSendRegOtp}
-                  disabled={sendingOtp || !isValidPhone10(regPhone)}
-                  className="px-4 py-2 text-xs font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap min-h-[38px]"
-                >
-                  {sendingOtp ? 'Sending...' : regOtpChallengeId ? 'Resend OTP' : 'Send OTP'}
-                </button>
-              </div>
-
-              {regOtpChallengeId && verifiedPhoneNumber !== regPhone && (
-                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                <div className="relative">
+                  <Phone className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
                   <input
-                    id="ob-otp"
-                    type="text"
+                    id="ob-phone"
+                    type="tel"
                     inputMode="numeric"
-                    maxLength={6}
-                    value={regOtpInput}
-                    onChange={(e) => setRegOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                    placeholder="Enter 6-digit OTP"
-                    className="flex-1 px-3 py-2 text-sm font-mono tracking-widest bg-white border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    maxLength={10}
+                    required
+                    value={regPhone}
+                    onChange={(e) => setRegPhone(normalizePhone10(e.target.value).slice(0, 10))}
+                    placeholder="9876543210"
+                    className="w-full pl-9 pr-3 py-2 text-sm font-mono bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
                   />
-                  <button
-                    type="button"
-                    onClick={handleVerifyRegOtp}
-                    disabled={verifyingOtp || regOtpInput.length !== 6}
-                    className="px-4 py-2 text-xs font-medium bg-[#15803D] text-white rounded-lg hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap min-h-[38px]"
-                  >
-                    {verifyingOtp ? 'Verifying...' : 'Verify OTP'}
-                  </button>
                 </div>
-              )}
+              </div>
+
+              <div>
+                <label htmlFor="ob-emergency" className="block text-xs font-medium text-[#57534E] mb-1">
+                  Emergency Contact <span className="text-[#B91C1C]">*</span>
+                </label>
+                <div className="relative">
+                  <ShieldAlert className="w-4 h-4 text-[#B45309] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                  <input
+                    id="ob-emergency"
+                    type="text"
+                    required
+                    maxLength={120}
+                    value={regEmergencyContact}
+                    onChange={(e) => setRegEmergencyContact(e.target.value)}
+                    placeholder="e.g. Father - 9811122233"
+                    className="w-full pl-9 pr-3 py-2 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
+              </div>
+
+              <div className="sm:col-span-2">
+                <label htmlFor="ob-payment" className="block text-xs font-medium text-[#57534E] mb-1">
+                  Payment / UPI Handle <span className="text-[#B91C1C]">*</span>
+                </label>
+                <div className="relative">
+                  <CreditCard className="w-4 h-4 text-[#7C3AED] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                  <input
+                    id="ob-payment"
+                    type="text"
+                    required
+                    maxLength={80}
+                    value={regPaymentHandle}
+                    onChange={(e) => setRegPaymentHandle(e.target.value)}
+                    placeholder="e.g. yourname@upi"
+                    className="w-full pl-9 pr-3 py-2 text-sm font-mono bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
+              </div>
             </div>
 
             {/* Password Setup */}
-            <div className="space-y-3">
+            <div className="space-y-3 pt-2 border-t border-[#E5E2DC]">
               <div className="text-xs font-semibold text-[#18181B]">
-                Step 2 · Create Account Password
+                Create Account Password <span className="text-[#B91C1C]">*</span>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="ob-password" className="block text-xs font-medium text-[#57534E] mb-1">
-                    New Password
+                    New Password <span className="text-[#B91C1C]">*</span>
                   </label>
                   <div className="relative">
                     <input
@@ -634,7 +483,7 @@ export function AuthScreen({
 
                 <div>
                   <label htmlFor="ob-confirm-password" className="block text-xs font-medium text-[#57534E] mb-1">
-                    Confirm Password
+                    Confirm Password <span className="text-[#B91C1C]">*</span>
                   </label>
                   <input
                     id="ob-confirm-password"
@@ -670,7 +519,7 @@ export function AuthScreen({
 
             <button
               type="submit"
-              disabled={submitting || !regPhoneProofToken || !passwordCheck.valid}
+              disabled={submitting || !allRegistrationFieldsFilled}
               className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors disabled:opacity-50 min-h-[44px]"
             >
               <ShieldCheck className="w-4 h-4" aria-hidden="true" />
@@ -682,7 +531,7 @@ export function AuthScreen({
     );
   }
 
-  // STANDARD SIGN IN / REGISTER SCREEN
+  // STANDARD SIGN IN / CREATE ACCOUNT SCREEN
   return (
     <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col">
       <header className="border-b border-[#E5E2DC] bg-white">
@@ -717,7 +566,7 @@ export function AuthScreen({
               Plan multi-stop trips and settle group expenses fairly.
             </h1>
             <p className="text-sm text-[#57534E] leading-relaxed">
-              Sign in with Google, Email or 10-digit Mobile + Password, or Mobile OTP. Every trip, expense split, and account update is recorded securely against your account.
+              Sign in with Google or with your Email ID / 10-digit Mobile Number and Password. Every trip, expense split, and account update is recorded securely against your account.
             </p>
 
             {initialJoinCode && (
@@ -737,20 +586,20 @@ export function AuthScreen({
               </div>
               <div>
                 <div className="font-semibold text-[#18181B] mb-0.5">Verified Member Accounts</div>
-                <div>10-digit OTP mobile verification &amp; owner-only profile controls</div>
+                <div>10-digit mobile contact &amp; owner-only profile controls</div>
               </div>
             </div>
           </div>
 
           {/* Authentication Card */}
           <div className="lg:col-span-7 bg-white border border-[#E5E2DC] rounded-xl p-6 sm:p-8 space-y-5">
-            {/* Primary Sign In / Register Switch */}
+            {/* Primary Sign In / Create Account Switch */}
             <div className="grid grid-cols-2 gap-1 p-1 bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg">
               <button
                 type="button"
                 onClick={() => {
                   setActiveTab('login');
-                  resetMessages();
+                  setLocalError(null);
                 }}
                 className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-md transition-colors ${
                   activeTab === 'login'
@@ -765,7 +614,7 @@ export function AuthScreen({
                 type="button"
                 onClick={() => {
                   setActiveTab('register');
-                  resetMessages();
+                  setLocalError(null);
                 }}
                 className={`inline-flex items-center justify-center gap-1.5 py-2 text-xs font-medium rounded-md transition-colors ${
                   activeTab === 'register'
@@ -784,173 +633,64 @@ export function AuthScreen({
               </div>
             )}
 
-            {localNotice && (
-              <div role="status" className="p-3 bg-[#15803D]/10 border border-[#15803D]/30 rounded-lg text-xs text-[#15803D]">
-                {localNotice}
-              </div>
-            )}
-
-            {/* LOGIN VIEW */}
+            {/* SIGN IN VIEW */}
             {activeTab === 'login' && (
               <div className="space-y-4">
-                <div className="flex items-center gap-2 border-b border-[#E5E2DC] pb-3">
+                <form onSubmit={handlePasswordLogin} className="space-y-4">
+                  <div>
+                    <label htmlFor="login-id" className="block text-xs font-medium text-[#57534E] mb-1">
+                      Email ID or 10-Digit Mobile Number
+                    </label>
+                    <div className="relative">
+                      <Mail className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                      <input
+                        id="login-id"
+                        type="text"
+                        required
+                        autoComplete="username"
+                        value={loginIdentifier}
+                        onChange={(e) => setLoginIdentifier(e.target.value)}
+                        placeholder="you@example.com or 9876543210"
+                        className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label htmlFor="login-password" className="block text-xs font-medium text-[#57534E] mb-1">
+                      Password
+                    </label>
+                    <div className="relative">
+                      <KeyRound className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                      <input
+                        id="login-password"
+                        type={showLoginPwd ? 'text' : 'password'}
+                        required
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(e) => setLoginPassword(e.target.value)}
+                        placeholder="Enter your password"
+                        className="w-full pl-9 pr-9 py-2.5 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPwd((p) => !p)}
+                        aria-label={showLoginPwd ? 'Hide password' : 'Show password'}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#57534E] hover:text-[#18181B]"
+                      >
+                        {showLoginPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
                   <button
-                    type="button"
-                    onClick={() => {
-                      setLoginMethod('password');
-                      resetMessages();
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
-                      loginMethod === 'password'
-                        ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#1D4ED8]/5'
-                        : 'border-[#E5E2DC] text-[#57534E] hover:text-[#18181B]'
-                    }`}
+                    type="submit"
+                    disabled={submitting}
+                    className="w-full py-2.5 text-sm font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] transition-colors disabled:opacity-50 min-h-[42px]"
                   >
-                    <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Email / Mobile + Password</span>
+                    {submitting ? 'Signing In...' : 'Sign In'}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setLoginMethod('otp');
-                      resetMessages();
-                    }}
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
-                      loginMethod === 'otp'
-                        ? 'border-[#1D4ED8] text-[#1D4ED8] bg-[#1D4ED8]/5'
-                        : 'border-[#E5E2DC] text-[#57534E] hover:text-[#18181B]'
-                    }`}
-                  >
-                    <Smartphone className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>Mobile + OTP</span>
-                  </button>
-                </div>
-
-                {loginMethod === 'password' ? (
-                  <form onSubmit={handlePasswordLogin} className="space-y-4">
-                    <div>
-                      <label htmlFor="login-id" className="block text-xs font-medium text-[#57534E] mb-1">
-                        Email ID or 10-Digit Mobile Number
-                      </label>
-                      <div className="relative">
-                        <Mail className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-                        <input
-                          id="login-id"
-                          type="text"
-                          required
-                          autoComplete="username"
-                          value={loginIdentifier}
-                          onChange={(e) => setLoginIdentifier(e.target.value)}
-                          placeholder="you@example.com or 9876543210"
-                          className="w-full pl-9 pr-3 py-2.5 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label htmlFor="login-password" className="block text-xs font-medium text-[#57534E] mb-1">
-                        Password
-                      </label>
-                      <div className="relative">
-                        <KeyRound className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-                        <input
-                          id="login-password"
-                          type={showLoginPwd ? 'text' : 'password'}
-                          required
-                          autoComplete="current-password"
-                          value={loginPassword}
-                          onChange={(e) => setLoginPassword(e.target.value)}
-                          placeholder="Enter your password"
-                          className="w-full pl-9 pr-9 py-2.5 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowLoginPwd((p) => !p)}
-                          aria-label={showLoginPwd ? 'Hide password' : 'Show password'}
-                          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[#57534E] hover:text-[#18181B]"
-                        >
-                          {showLoginPwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                        </button>
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={submitting}
-                      className="w-full py-2.5 text-sm font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] transition-colors disabled:opacity-50 min-h-[42px]"
-                    >
-                      {submitting ? 'Signing In...' : 'Sign In'}
-                    </button>
-                  </form>
-                ) : (
-                  <form onSubmit={handleOtpLoginSubmit} className="space-y-4">
-                    {otpLoginPreview && (
-                      <div className="p-3 bg-[#FAF9F6] border border-[#1D4ED8]/35 rounded-lg text-xs text-[#18181B]">
-                        <strong>Preview SMS Code (Dev Mode):</strong>{' '}
-                        <span className="font-mono font-semibold text-[#1D4ED8] tracking-widest">
-                          {otpLoginPreview}
-                        </span>
-                      </div>
-                    )}
-
-                    <div>
-                      <label htmlFor="otp-login-phone" className="block text-xs font-medium text-[#57534E] mb-1">
-                        Registered 10-Digit Mobile Number
-                      </label>
-                      <div className="flex gap-2">
-                        <div className="relative flex-1">
-                          <Phone className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-                          <input
-                            id="otp-login-phone"
-                            type="tel"
-                            inputMode="numeric"
-                            maxLength={10}
-                            required
-                            value={otpLoginPhone}
-                            onChange={(e) => setOtpLoginPhone(normalizePhone10(e.target.value).slice(0, 10))}
-                            placeholder="10-digit mobile number"
-                            className="w-full pl-9 pr-3 py-2.5 text-sm font-mono bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleSendLoginOtp}
-                          disabled={sendingOtp || !isValidPhone10(otpLoginPhone)}
-                          className="px-4 py-2 text-xs font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
-                        >
-                          {sendingOtp ? 'Sending...' : otpLoginChallengeId ? 'Resend OTP' : 'Send OTP'}
-                        </button>
-                      </div>
-                    </div>
-
-                    {otpLoginChallengeId && (
-                      <div>
-                        <label htmlFor="otp-login-code" className="block text-xs font-medium text-[#57534E] mb-1">
-                          6-Digit OTP Code
-                        </label>
-                        <input
-                          id="otp-login-code"
-                          type="text"
-                          inputMode="numeric"
-                          maxLength={6}
-                          required
-                          value={otpLoginCode}
-                          onChange={(e) => setOtpLoginCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                          placeholder="Enter 6-digit OTP"
-                          className="w-full px-3 py-2.5 text-sm font-mono tracking-widest bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                        />
-                      </div>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={submitting || !otpLoginChallengeId || otpLoginCode.length !== 6}
-                      className="w-full py-2.5 text-sm font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] transition-colors disabled:opacity-50 min-h-[42px]"
-                    >
-                      {submitting ? 'Verifying OTP...' : 'Verify OTP & Sign In'}
-                    </button>
-                  </form>
-                )}
+                </form>
 
                 <div className="relative py-2">
                   <div className="absolute inset-0 flex items-center">
@@ -973,22 +713,17 @@ export function AuthScreen({
               </div>
             )}
 
-            {/* REGISTRATION VIEW */}
+            {/* REGISTRATION VIEW (ALL FIELDS MANDATORY) */}
             {activeTab === 'register' && (
               <form onSubmit={handleRegisterSubmit} className="space-y-4">
-                {regOtpPreview && (
-                  <div className="p-3 bg-[#FAF9F6] border border-[#1D4ED8]/35 rounded-lg text-xs text-[#18181B]">
-                    <strong>Preview SMS Code (Dev Mode):</strong>{' '}
-                    <span className="font-mono font-semibold text-[#1D4ED8] tracking-widest">
-                      {regOtpPreview}
-                    </span>
-                  </div>
-                )}
+                <p className="text-xs text-[#57534E]">
+                  All fields marked with <span className="text-[#B91C1C] font-semibold">*</span> are mandatory for first-time registration.
+                </p>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div>
                     <label htmlFor="reg-name" className="block text-xs font-medium text-[#57534E] mb-1">
-                      Full Name
+                      Full Name <span className="text-[#B91C1C]">*</span>
                     </label>
                     <input
                       id="reg-name"
@@ -1004,7 +739,7 @@ export function AuthScreen({
 
                   <div>
                     <label htmlFor="reg-email" className="block text-xs font-medium text-[#57534E] mb-1">
-                      Email ID
+                      Email ID <span className="text-[#B91C1C]">*</span>
                     </label>
                     <input
                       id="reg-email"
@@ -1020,8 +755,57 @@ export function AuthScreen({
                   </div>
 
                   <div>
+                    <label htmlFor="reg-phone" className="block text-xs font-medium text-[#57534E] mb-1">
+                      10-Digit Mobile Number <span className="text-[#B91C1C]">*</span>
+                    </label>
+                    <input
+                      id="reg-phone"
+                      type="tel"
+                      inputMode="numeric"
+                      maxLength={10}
+                      required
+                      value={regPhone}
+                      onChange={(e) => setRegPhone(normalizePhone10(e.target.value).slice(0, 10))}
+                      placeholder="9876543210"
+                      className="w-full px-3 py-2 text-sm font-mono bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+
+                  <div>
+                    <label htmlFor="reg-emergency" className="block text-xs font-medium text-[#57534E] mb-1">
+                      Emergency Contact <span className="text-[#B91C1C]">*</span>
+                    </label>
+                    <input
+                      id="reg-emergency"
+                      type="text"
+                      required
+                      maxLength={120}
+                      value={regEmergencyContact}
+                      onChange={(e) => setRegEmergencyContact(e.target.value)}
+                      placeholder="e.g. Father - 9811122233"
+                      className="w-full px-3 py-2 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+
+                  <div className="sm:col-span-2">
+                    <label htmlFor="reg-payment" className="block text-xs font-medium text-[#57534E] mb-1">
+                      Payment / UPI Handle <span className="text-[#B91C1C]">*</span>
+                    </label>
+                    <input
+                      id="reg-payment"
+                      type="text"
+                      required
+                      maxLength={80}
+                      value={regPaymentHandle}
+                      onChange={(e) => setRegPaymentHandle(e.target.value)}
+                      placeholder="e.g. riya@upi"
+                      className="w-full px-3 py-2 text-sm font-mono bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                    />
+                  </div>
+
+                  <div>
                     <label htmlFor="reg-password" className="block text-xs font-medium text-[#57534E] mb-1">
-                      Password
+                      Password <span className="text-[#B91C1C]">*</span>
                     </label>
                     <div className="relative">
                       <input
@@ -1047,7 +831,7 @@ export function AuthScreen({
 
                   <div>
                     <label htmlFor="reg-confirm" className="block text-xs font-medium text-[#57534E] mb-1">
-                      Confirm Password
+                      Confirm Password <span className="text-[#B91C1C]">*</span>
                     </label>
                     <input
                       id="reg-confirm"
@@ -1080,76 +864,9 @@ export function AuthScreen({
                   </span>
                 </div>
 
-                {/* 10-digit Phone + OTP */}
-                <div className="p-3.5 bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <label htmlFor="reg-phone" className="text-xs font-medium text-[#18181B]">
-                      10-Digit Mobile Number (OTP Verification Required)
-                    </label>
-                    {verifiedPhoneNumber && verifiedPhoneNumber === regPhone && (
-                      <span className="inline-flex items-center gap-1 text-xs font-medium text-[#15803D]">
-                        <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        Verified
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex flex-col sm:flex-row gap-2">
-                    <input
-                      id="reg-phone"
-                      type="tel"
-                      inputMode="numeric"
-                      maxLength={10}
-                      required
-                      value={regPhone}
-                      onChange={(e) => {
-                        const digits = normalizePhone10(e.target.value).slice(0, 10);
-                        setRegPhone(digits);
-                        if (digits !== verifiedPhoneNumber) {
-                          setRegPhoneProofToken(null);
-                          setVerifiedPhoneNumber(null);
-                        }
-                      }}
-                      placeholder="10-digit mobile number"
-                      className="flex-1 px-3 py-2 text-sm font-mono bg-white border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleSendRegOtp}
-                      disabled={sendingOtp || !isValidPhone10(regPhone)}
-                      className="px-4 py-2 text-xs font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
-                    >
-                      {sendingOtp ? 'Sending...' : regOtpChallengeId ? 'Resend OTP' : 'Send OTP'}
-                    </button>
-                  </div>
-
-                  {regOtpChallengeId && verifiedPhoneNumber !== regPhone && (
-                    <div className="flex flex-col sm:flex-row gap-2">
-                      <input
-                        id="reg-otp"
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={regOtpInput}
-                        onChange={(e) => setRegOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                        placeholder="Enter 6-digit OTP"
-                        className="flex-1 px-3 py-2 text-sm font-mono tracking-widest bg-white border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                      />
-                      <button
-                        type="button"
-                        onClick={handleVerifyRegOtp}
-                        disabled={verifyingOtp || regOtpInput.length !== 6}
-                        className="px-4 py-2 text-xs font-medium bg-[#15803D] text-white rounded-lg hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap"
-                      >
-                        {verifyingOtp ? 'Verifying...' : 'Verify OTP'}
-                      </button>
-                    </div>
-                  )}
-                </div>
-
                 <button
                   type="submit"
-                  disabled={submitting || !regPhoneProofToken || !passwordCheck.valid}
+                  disabled={submitting || !allRegistrationFieldsFilled}
                   className="w-full py-2.5 text-sm font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors disabled:opacity-50 min-h-[42px]"
                 >
                   {submitting ? 'Creating Account...' : 'Create Account'}

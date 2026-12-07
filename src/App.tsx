@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   onAuthStateChanged,
-  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
   updateProfile,
@@ -11,24 +10,15 @@ import {
   Calculator,
   Check,
   Copy,
-  KeyRound,
   LayoutDashboard,
-  LogIn,
-  LogOut,
   Map as MapIcon,
   Receipt,
-  ShieldCheck,
   UserCircle,
   Users,
   Wallet,
 } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
-import {
-  clearOtpSession,
-  fetchOtpSession,
-  updateServerVerifiedPhone,
-  type VerifiedOtpAccountSummary,
-} from './lib/authApi';
+import { updateServerVerifiedPhone } from './lib/authApi';
 import {
   createCloudExpense,
   createCloudTrip,
@@ -125,7 +115,7 @@ function loadInitialDemoProfile(): UserProfile {
     emergencyContact: null,
     paymentHandle: null,
     hasPassword: true,
-    authProviders: ['password', 'phone-otp'],
+    authProviders: ['password'],
     onboardingCompleted: true,
     tripIds: ['demo_rajasthan_2026'],
     deletedTripIds: [],
@@ -162,14 +152,6 @@ export default function App() {
   const [userActivities, setUserActivities] = useState<UserActivity[]>([]);
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
-
-  // Mobile + OTP verified server session (HttpOnly cookie)
-  const [otpVerifiedAccount, setOtpVerifiedAccount] = useState<VerifiedOtpAccountSummary | null>(
-    null,
-  );
-  const [otpUnlockPassword, setOtpUnlockPassword] = useState('');
-  const [otpUnlockError, setOtpUnlockError] = useState<string | null>(null);
-  const [otpUnlocking, setOtpUnlocking] = useState(false);
 
   const [cloudTrips, setCloudTrips] = useState<Trip[]>([]);
   const [tripsLoaded, setTripsLoaded] = useState(false);
@@ -226,17 +208,6 @@ export default function App() {
     }
   }, []);
 
-  // Check if an HttpOnly Mobile OTP session cookie is active
-  useEffect(() => {
-    void fetchOtpSession()
-      .then((res) => {
-        if (res.authenticated && res.account) {
-          setOtpVerifiedAccount(res.account);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
   // Auth listener & per-user Firestore profile bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (nextUser) => {
@@ -244,7 +215,6 @@ export default function App() {
       setAuthReady(true);
       if (nextUser) {
         setDemoMode(false);
-        setOtpVerifiedAccount(null);
         setProfileLoaded(false);
         void ensureUserProfile(nextUser)
           .then((prof) => {
@@ -301,7 +271,7 @@ export default function App() {
     [user],
   );
 
-  // Enforce mandatory Post-Google Onboarding (10-digit OTP + Password setup) before Dashboard access
+  // Enforce mandatory Post-Google Onboarding (all required fields + Password setup) before Dashboard access
   const needsOnboarding = useMemo(() => {
     if (!user || !profileLoaded) return false;
     return requiresAccountOnboarding(userProfile, userProviderIds);
@@ -547,8 +517,6 @@ export default function App() {
 
   async function handleSignOut() {
     setCloudError(null);
-    setOtpVerifiedAccount(null);
-    await clearOtpSession();
     if (isDemoActive) {
       setDemoMode(false);
       setActiveTab('dashboard');
@@ -562,7 +530,6 @@ export default function App() {
     displayName: string;
     phone: string | null;
     phoneVerified: boolean;
-    phoneProofToken: string | null;
     emergencyContact: string;
     paymentHandle: string;
   }) {
@@ -611,13 +578,12 @@ export default function App() {
     if (!user) return;
     setCloudError(null);
 
-    // If user verified a new 10-digit phone number, update server auth phone registry first
-    if (input.phone && input.phoneProofToken) {
+    // Sync updated 10-digit mobile number to server auth registry for Mobile + Password sign-in
+    if (input.phone && input.phone !== (userProfile?.phone ?? null)) {
       const idToken = await user.getIdToken(true);
       await updateServerVerifiedPhone(idToken, {
         displayName: input.displayName,
         phone: input.phone,
-        phoneProofToken: input.phoneProofToken,
       });
     }
 
@@ -1161,25 +1127,6 @@ export default function App() {
     });
   }
 
-  async function handleOtpUnlockWithPassword(e: React.FormEvent) {
-    e.preventDefault();
-    if (!otpVerifiedAccount || !otpUnlockPassword) return;
-    setOtpUnlockError(null);
-    setOtpUnlocking(true);
-    try {
-      await signInWithEmailAndPassword(auth, otpVerifiedAccount.email, otpUnlockPassword);
-      setOtpUnlockPassword('');
-    } catch (err) {
-      setOtpUnlockError(
-        err instanceof Error
-          ? err.message
-          : 'Unable to unlock cloud sync. Check your password or continue with Google.',
-      );
-    } finally {
-      setOtpUnlocking(false);
-    }
-  }
-
   // 1. Auth Initialization Loading Screen
   if ((!authReady || (user && !profileLoaded)) && !demoMode) {
     return (
@@ -1194,7 +1141,7 @@ export default function App() {
     );
   }
 
-  // 2. Mandatory Post-Google Onboarding Gate (10-digit Mobile OTP + Password Creation)
+  // 2. Mandatory Post-Google First-Time Registration Gate (All fields + Password required)
   if (user && profileLoaded && needsOnboarding) {
     return (
       <AuthScreen
@@ -1204,96 +1151,12 @@ export default function App() {
         signingInGoogle={signingIn}
         onGoogleSignIn={handleGoogleSignIn}
         onOnboardingComplete={() => setActiveTab('dashboard')}
-        onOtpSessionSuccess={setOtpVerifiedAccount}
         onSignOutOnboarding={handleSignOut}
       />
     );
   }
 
-  // 3. Mobile + OTP Verified Session Unlock Screen (attaches Firestore Auth session cleanly)
-  if (!user && !demoMode && otpVerifiedAccount) {
-    return (
-      <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col">
-        <header className="border-b border-[#E5E2DC] bg-white">
-          <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-            <span className="font-serif text-xl sm:text-2xl font-semibold tracking-tight text-[#18181B]">
-              TripSplit
-            </span>
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#57534E] border border-[#E5E2DC] rounded-lg hover:text-[#18181B]"
-            >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Sign Out</span>
-            </button>
-          </div>
-        </header>
-
-        <main className="flex-1 flex items-center justify-center px-4 py-12">
-          <div className="max-w-md w-full bg-white border border-[#E5E2DC] rounded-xl p-6 sm:p-8 space-y-5">
-            <div className="space-y-1.5">
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D]">
-                <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-                <span>Mobile OTP Verified ({otpVerifiedAccount.phone})</span>
-              </div>
-              <h1 className="font-serif text-2xl font-semibold text-[#18181B]">
-                Welcome back, {otpVerifiedAccount.displayName}
-              </h1>
-              <p className="text-xs text-[#57534E]">
-                Your mobile number is verified for account <span className="font-mono">{otpVerifiedAccount.maskedEmail}</span>. Confirm your password or continue with Google once to connect live Firestore database sync.
-              </p>
-            </div>
-
-            {otpUnlockError && (
-              <div role="alert" className="p-3 bg-[#B91C1C]/10 border border-[#B91C1C]/30 rounded-lg text-xs text-[#B91C1C]">
-                {otpUnlockError}
-              </div>
-            )}
-
-            <form onSubmit={handleOtpUnlockWithPassword} className="space-y-3">
-              <div>
-                <label htmlFor="otp-unlock-pwd" className="block text-xs font-medium text-[#57534E] mb-1">
-                  Account Password
-                </label>
-                <div className="relative">
-                  <KeyRound className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
-                  <input
-                    id="otp-unlock-pwd"
-                    type="password"
-                    required
-                    value={otpUnlockPassword}
-                    onChange={(e) => setOtpUnlockPassword(e.target.value)}
-                    placeholder="Enter password to unlock cloud ledger"
-                    className="w-full pl-9 pr-3 py-2 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                  />
-                </div>
-              </div>
-              <button
-                type="submit"
-                disabled={otpUnlocking}
-                className="w-full py-2.5 text-xs font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] disabled:opacity-50 min-h-[40px]"
-              >
-                {otpUnlocking ? 'Connecting Cloud Sync...' : 'Unlock Dashboard'}
-              </button>
-            </form>
-
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={signingIn}
-              className="w-full inline-flex items-center justify-center gap-2 py-2.5 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] disabled:opacity-50 min-h-[40px]"
-            >
-              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{signingIn ? 'Opening Google...' : 'Continue with Google'}</span>
-            </button>
-          </div>
-        </main>
-      </div>
-    );
-  }
-
-  // 4. Welcome & Multi-Method Sign-In / Registration Screen
+  // 3. Welcome & Sign-In / Registration Screen
   if (!user && !demoMode) {
     return (
       <AuthScreen
@@ -1303,7 +1166,6 @@ export default function App() {
         signingInGoogle={signingIn}
         onGoogleSignIn={handleGoogleSignIn}
         onOnboardingComplete={() => setActiveTab('dashboard')}
-        onOtpSessionSuccess={setOtpVerifiedAccount}
       />
     );
   }
@@ -1367,96 +1229,81 @@ export default function App() {
         </div>
       </header>
 
-      {/* Contextual Per-User Trip Workspace Strip */}
-      <div className="bg-white border-b border-[#E5E2DC]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-          <div className="space-y-1 min-w-0">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#57534E]">
-              <span className="font-medium text-[#18181B] whitespace-nowrap">
-                {displayUser.displayName}
-              </span>
-              {activeTrip && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums whitespace-nowrap">
-                    {activeTrip.startDate} to {activeTrip.endDate}
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="whitespace-nowrap">
-                    Status:{' '}
-                    <strong className={activeTrip.status === 'active' ? 'text-[#15803D]' : 'text-[#57534E]'}>
-                      {activeTrip.status === 'active' ? 'Active' : 'Closed'}
-                    </strong>
-                  </span>
-                  <span aria-hidden="true">·</span>
-                  <span className="font-mono tabular-nums text-[#18181B] whitespace-nowrap">
-                    Total {formatMoney(analytics.totalMinor, activeTrip.baseCurrency)}
-                  </span>
-                </>
-              )}
-            </div>
+      {/* Contextual Per-User Trip Workspace Strip (visible only in trip tabs, hidden in Dashboard & My Account) */}
+      {activeTab !== 'dashboard' && activeTab !== 'account' && activeTrip && (
+        <div className="bg-white border-b border-[#E5E2DC]">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+            <div className="space-y-1 min-w-0">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-[#57534E]">
+                <span className="font-medium text-[#18181B] whitespace-nowrap">
+                  {displayUser.displayName}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums whitespace-nowrap">
+                  {activeTrip.startDate} to {activeTrip.endDate}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="whitespace-nowrap">
+                  Status:{' '}
+                  <strong className={activeTrip.status === 'active' ? 'text-[#15803D]' : 'text-[#57534E]'}>
+                    {activeTrip.status === 'active' ? 'Active' : 'Closed'}
+                  </strong>
+                </span>
+                <span aria-hidden="true">·</span>
+                <span className="font-mono tabular-nums text-[#18181B] whitespace-nowrap">
+                  Total {formatMoney(analytics.totalMinor, activeTrip.baseCurrency)}
+                </span>
+              </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#18181B] tracking-tight">
-                {activeTab === 'account'
-                  ? 'My Account'
-                  : activeTrip
-                    ? activeTrip.name
-                    : 'Your TripSplit Dashboard'}
-              </h1>
+              <div className="flex flex-wrap items-center gap-3">
+                <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#18181B] tracking-tight">
+                  {activeTrip.name}
+                </h1>
 
-              {tripsList.length > 0 && activeTab !== 'account' && (
-                <select
-                  value={effectiveSelectedTripId ?? ''}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
-                    if (isDemoActive) {
-                      setDemoWorkspace((prev) => ({ ...prev, selectedTripId: nextId }));
-                    } else {
-                      setSelectedTripId(nextId);
-                    }
-                  }}
-                  aria-label="Switch active trip"
-                  className="px-2.5 py-1 text-xs font-medium bg-[#FAF9F6] border border-[#E5E2DC] rounded-md focus:outline-none focus:border-[#1D4ED8]"
-                >
-                  {tripsList.map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.name} ({t.status})
-                    </option>
-                  ))}
-                </select>
-              )}
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {activeTrip && !isViewOnlyMember && (
-              <button
-                type="button"
-                onClick={handleCopyInviteLink}
-                title="Copy shareable trip invite link"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-medium text-[#18181B] bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg hover:border-[#18181B] whitespace-nowrap min-h-[34px]"
-              >
-                {copiedCode ? (
-                  <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
-                ) : (
-                  <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                {tripsList.length > 0 && (
+                  <select
+                    value={effectiveSelectedTripId ?? ''}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      if (isDemoActive) {
+                        setDemoWorkspace((prev) => ({ ...prev, selectedTripId: nextId }));
+                      } else {
+                        setSelectedTripId(nextId);
+                      }
+                    }}
+                    aria-label="Switch active trip"
+                    className="px-2.5 py-1 text-xs font-medium bg-[#FAF9F6] border border-[#E5E2DC] rounded-md focus:outline-none focus:border-[#1D4ED8]"
+                  >
+                    {tripsList.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name} ({t.status})
+                      </option>
+                    ))}
+                  </select>
                 )}
-                <span>{copiedCode ? 'Link Copied' : `Code: ${activeTrip.joinCode}`}</span>
-              </button>
-            )}
+              </div>
+            </div>
 
-            <button
-              type="button"
-              onClick={handleSignOut}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#57534E] border border-[#E5E2DC] rounded-lg hover:text-[#18181B] whitespace-nowrap min-h-[34px]"
-            >
-              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>{isDemoActive ? 'Exit Preview' : 'Sign Out'}</span>
-            </button>
+            {!isViewOnlyMember && (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleCopyInviteLink}
+                  title="Copy shareable trip invite link"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono font-medium text-[#18181B] bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg hover:border-[#18181B] whitespace-nowrap min-h-[34px]"
+                >
+                  {copiedCode ? (
+                    <Check className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copiedCode ? 'Link Copied' : `Code: ${activeTrip.joinCode}`}</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
-      </div>
+      )}
 
       {/* Inline Cloud Error Alert */}
       {cloudError && (
@@ -1489,6 +1336,7 @@ export default function App() {
             activities={effectiveActivities}
             isDemoMode={isDemoActive}
             onSaveAccount={handleSaveMyAccount}
+            onSignOut={handleSignOut}
           />
         ) : activeTab === 'dashboard' || !activeTrip ? (
           <UserDashboardView

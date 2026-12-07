@@ -74,32 +74,69 @@ test('profile completion status flags missing contact and payment details for Da
   assert.equal(complete.missingLabels.length, 0);
 });
 
-test('post-Google onboarding guard blocks Dashboard until both phone OTP and password are set', () => {
+test('post-Google onboarding guard blocks Dashboard until all mandatory registration fields and password are set', () => {
   assert.equal(requiresAccountOnboarding(null, ['google.com']), true);
   assert.equal(
     requiresAccountOnboarding(
-      { onboardingCompleted: false, phone: null, phoneVerified: false, hasPassword: false },
+      {
+        onboardingCompleted: false,
+        phone: null,
+        emergencyContact: null,
+        paymentHandle: null,
+        hasPassword: false,
+      },
       ['google.com'],
     ),
     true,
   );
   assert.equal(
     requiresAccountOnboarding(
-      { onboardingCompleted: true, phone: '9876543210', phoneVerified: true, hasPassword: false },
+      {
+        onboardingCompleted: true,
+        phone: '9876543210',
+        emergencyContact: 'Father - 9811122233',
+        paymentHandle: 'aman@upi',
+        hasPassword: false,
+      },
       ['google.com'],
     ),
     true,
   );
   assert.equal(
     requiresAccountOnboarding(
-      { onboardingCompleted: true, phone: '9876543210', phoneVerified: false, hasPassword: true },
+      {
+        onboardingCompleted: true,
+        phone: '9876543210',
+        emergencyContact: null,
+        paymentHandle: 'aman@upi',
+        hasPassword: true,
+      },
       ['google.com', 'password'],
     ),
     true,
   );
   assert.equal(
     requiresAccountOnboarding(
-      { onboardingCompleted: true, phone: '9876543210', phoneVerified: true, hasPassword: true },
+      {
+        onboardingCompleted: true,
+        phone: '9876543210',
+        emergencyContact: 'Father - 9811122233',
+        paymentHandle: '',
+        hasPassword: true,
+      },
+      ['google.com', 'password'],
+    ),
+    true,
+  );
+  assert.equal(
+    requiresAccountOnboarding(
+      {
+        onboardingCompleted: true,
+        phone: '9876543210',
+        emergencyContact: 'Father - 9811122233',
+        paymentHandle: 'aman@upi',
+        hasPassword: true,
+      },
       ['google.com', 'password'],
     ),
     false,

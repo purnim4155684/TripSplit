@@ -136,19 +136,31 @@ export function getProfileCompletionStatus(
 }
 
 /**
- * Determines whether a signed-in user must complete post-Google registration
- * (verifying a 10-digit phone number via OTP and creating a password)
+ * Determines whether a signed-in user must complete first-time registration / post-Google setup
+ * (10-digit phone, emergency contact, payment/UPI handle, and account password)
  * before being redirected to the Dashboard.
  */
 export function requiresAccountOnboarding(
-  profile: Pick<UserProfile, 'onboardingCompleted' | 'phone' | 'phoneVerified' | 'hasPassword'> | null | undefined,
+  profile:
+    | Pick<
+        UserProfile,
+        'onboardingCompleted' | 'phone' | 'emergencyContact' | 'paymentHandle' | 'hasPassword'
+      >
+    | null
+    | undefined,
   firebaseProviderIds: string[] = [],
 ): boolean {
   if (!profile) return true;
   const hasPasswordProvider =
     Boolean(profile.hasPassword) || firebaseProviderIds.includes('password');
-  const hasVerifiedPhone = Boolean(
-    profile.phoneVerified && profile.phone && isValidPhone10(profile.phone),
+  const hasValidPhone = Boolean(profile.phone && isValidPhone10(profile.phone));
+  const hasEmergency = Boolean(profile.emergencyContact && profile.emergencyContact.trim().length > 0);
+  const hasPayment = Boolean(profile.paymentHandle && profile.paymentHandle.trim().length > 0);
+  return !(
+    profile.onboardingCompleted &&
+    hasPasswordProvider &&
+    hasValidPhone &&
+    hasEmergency &&
+    hasPayment
   );
-  return !(profile.onboardingCompleted && hasPasswordProvider && hasVerifiedPhone);
 }

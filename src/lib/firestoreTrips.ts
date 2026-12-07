@@ -216,6 +216,8 @@ export async function completeUserRegistrationProfile(
   input: {
     displayName: string;
     phone: string;
+    emergencyContact: string;
+    paymentHandle: string;
     authProviders: string[];
     isPostGoogleOnboarding: boolean;
   },
@@ -224,8 +226,17 @@ export async function completeUserRegistrationProfile(
   const cleanName = input.displayName.trim().slice(0, 80) || getActorName(user);
   const email = user.email ? user.email.toLowerCase().slice(0, 160) : null;
   const cleanPhone = input.phone.trim();
+  const cleanEmergency = input.emergencyContact.trim().slice(0, 120);
+  const cleanPayment = input.paymentHandle.trim().slice(0, 80);
+
   if (!isValidPhone10(cleanPhone)) {
     throw new Error('Phone number must be exactly 10 digits.');
+  }
+  if (!cleanEmergency) {
+    throw new Error('Emergency contact is required.');
+  }
+  if (!cleanPayment) {
+    throw new Error('Payment / UPI handle is required.');
   }
 
   try {
@@ -247,8 +258,8 @@ export async function completeUserRegistrationProfile(
         email,
         phone: cleanPhone,
         phoneVerified: true,
-        emergencyContact: null,
-        paymentHandle: null,
+        emergencyContact: cleanEmergency,
+        paymentHandle: cleanPayment,
         hasPassword: true,
         authProviders: providers,
         onboardingCompleted: true,
@@ -265,6 +276,8 @@ export async function completeUserRegistrationProfile(
           ...(existing.data()?.email ? {} : { email }),
           phone: cleanPhone,
           phoneVerified: true,
+          emergencyContact: cleanEmergency,
+          paymentHandle: cleanPayment,
           hasPassword: true,
           authProviders: providers,
           onboardingCompleted: true,
@@ -279,8 +292,8 @@ export async function completeUserRegistrationProfile(
       buildUserActivityDoc(
         input.isPostGoogleOnboarding ? 'account_onboarding_completed' : 'account_registered',
         input.isPostGoogleOnboarding
-          ? `Completed Google account security setup with verified mobile ${cleanPhone} and password login.`
-          : `Registered new TripSplit account (${email ?? cleanPhone}) with OTP-verified mobile ${cleanPhone}.`,
+          ? `Completed Google account setup with mobile ${cleanPhone}, contact details, and password login.`
+          : `Registered new TripSplit account (${email ?? cleanPhone}) with mobile ${cleanPhone}.`,
       ),
     );
     await batch.commit();

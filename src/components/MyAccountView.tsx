@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
   Activity,
-  CheckCircle2,
   CreditCard,
   Lock,
+  LogOut,
   Mail,
   Phone,
   Save,
@@ -17,7 +17,6 @@ import {
   isValidPhone10,
   normalizePhone10,
 } from '../utils/account';
-import { sendPhoneOtp, verifyPhoneOtp } from '../lib/authApi';
 
 interface MyAccountViewProps {
   profile: UserProfile;
@@ -27,10 +26,10 @@ interface MyAccountViewProps {
     displayName: string;
     phone: string | null;
     phoneVerified: boolean;
-    phoneProofToken: string | null;
     emergencyContact: string;
     paymentHandle: string;
   }) => Promise<void> | void;
+  onSignOut: () => Promise<void> | void;
 }
 
 export function MyAccountView({
@@ -38,20 +37,12 @@ export function MyAccountView({
   activities,
   isDemoMode = false,
   onSaveAccount,
+  onSignOut,
 }: MyAccountViewProps) {
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [phone, setPhone] = useState(profile.phone ?? '');
   const [emergencyContact, setEmergencyContact] = useState(profile.emergencyContact ?? '');
   const [paymentHandle, setPaymentHandle] = useState(profile.paymentHandle ?? '');
-
-  // OTP state when adding or changing the 10-digit mobile number
-  const [otpChallengeId, setOtpChallengeId] = useState<string | null>(null);
-  const [otpInput, setOtpInput] = useState('');
-  const [otpPreview, setOtpPreview] = useState<string | null>(null);
-  const [phoneProofToken, setPhoneProofToken] = useState<string | null>(null);
-  const [verifiedNewPhone, setVerifiedNewPhone] = useState<string | null>(null);
-  const [sendingOtp, setSendingOtp] = useState(false);
-  const [verifyingOtp, setVerifyingOtp] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,73 +56,7 @@ export function MyAccountView({
   }, [profile.uid, profile.displayName, profile.phone, profile.emergencyContact, profile.paymentHandle]);
 
   const cleanPhone = normalizePhone10(phone);
-  const isPhoneChanged = cleanPhone !== (profile.phone ?? '');
-  const isCurrentPhoneAlreadyVerified =
-    !isPhoneChanged && Boolean(profile.phoneVerified && profile.phone && isValidPhone10(profile.phone));
-  const isNewPhoneVerified =
-    isPhoneChanged && Boolean(phoneProofToken && verifiedNewPhone === cleanPhone);
-  const needsPhoneOtpVerification =
-    cleanPhone.length > 0 && !isCurrentPhoneAlreadyVerified && !isNewPhoneVerified;
-
   const completion = getProfileCompletionStatus(profile);
-
-  async function handleSendOtp() {
-    setError(null);
-    setSavedNotice(null);
-    if (!isValidPhone10(cleanPhone)) {
-      setError('Phone number must be exactly 10 digits.');
-      return;
-    }
-    setSendingOtp(true);
-    try {
-      const resp = await sendPhoneOtp(cleanPhone, 'update-phone');
-      setOtpChallengeId(resp.challengeId);
-      setPhoneProofToken(null);
-      setVerifiedNewPhone(null);
-      setOtpPreview(resp.previewCode ?? null);
-      setSavedNotice(
-        resp.deliveryChannel === 'sms'
-          ? `Verification OTP sent via SMS to ${cleanPhone}.`
-          : `Verification OTP generated for ${cleanPhone} (valid for 5 minutes).`,
-      );
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to send OTP.');
-    } finally {
-      setSendingOtp(false);
-    }
-  }
-
-  async function handleVerifyOtp() {
-    setError(null);
-    setSavedNotice(null);
-    if (!otpChallengeId) {
-      setError('Request an OTP first.');
-      return;
-    }
-    const code = otpInput.replace(/\D/g, '');
-    if (code.length !== 6) {
-      setError('Enter the 6-digit OTP.');
-      return;
-    }
-    setVerifyingOtp(true);
-    try {
-      const resp = await verifyPhoneOtp({
-        challengeId: otpChallengeId,
-        phone: cleanPhone,
-        purpose: 'update-phone',
-        otp: code,
-      });
-      setPhoneProofToken(resp.phoneProofToken);
-      setVerifiedNewPhone(cleanPhone);
-      setOtpPreview(null);
-      setOtpInput('');
-      setSavedNotice(`Mobile number ${cleanPhone} verified via OTP. Click Save Details to update your account.`);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'OTP verification failed.');
-    } finally {
-      setVerifyingOtp(false);
-    }
-  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -142,12 +67,16 @@ export function MyAccountView({
       setError('Display name cannot be empty.');
       return;
     }
-    if (cleanPhone.length > 0 && !isValidPhone10(cleanPhone)) {
+    if (!isValidPhone10(cleanPhone)) {
       setError('Phone number must be exactly 10 digits.');
       return;
     }
-    if (needsPhoneOtpVerification) {
-      setError('Please verify your 10-digit mobile number with OTP before saving.');
+    if (!emergencyContact.trim()) {
+      setError('Emergency contact cannot be empty.');
+      return;
+    }
+    if (!paymentHandle.trim()) {
+      setError('Payment / UPI handle cannot be empty.');
       return;
     }
 
@@ -155,17 +84,11 @@ export function MyAccountView({
     try {
       await onSaveAccount({
         displayName: displayName.trim(),
-        phone: cleanPhone.length === 10 ? cleanPhone : null,
-        phoneVerified: Boolean(
-          cleanPhone.length === 10 && (isCurrentPhoneAlreadyVerified || isNewPhoneVerified),
-        ),
-        phoneProofToken: isNewPhoneVerified ? phoneProofToken : null,
+        phone: cleanPhone,
+        phoneVerified: true,
         emergencyContact: emergencyContact.trim(),
         paymentHandle: paymentHandle.trim(),
       });
-      setOtpChallengeId(null);
-      setPhoneProofToken(null);
-      setVerifiedNewPhone(null);
       setSavedNotice(
         'Personal details saved and synced to the Members tab across all your trips.',
       );
@@ -185,9 +108,19 @@ export function MyAccountView({
             Manage your personal contact and payment details here. Only you can edit these details — not even a trip admin — and updates automatically appear in the Members tab for your group.
           </p>
         </div>
-        <div className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#15803D] bg-white border border-[#15803D]/35 rounded-lg">
-          <Lock className="w-3.5 h-3.5" aria-hidden="true" />
-          <span>Owner-Only Editable</span>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#15803D] bg-white border border-[#15803D]/35 rounded-lg min-h-[36px]">
+            <Lock className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Owner-Only Editable</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => void onSignOut()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium text-[#B91C1C] bg-white border border-[#B91C1C]/35 rounded-lg hover:bg-[#B91C1C]/5 transition-colors whitespace-nowrap min-h-[36px]"
+          >
+            <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>Sign Out</span>
+          </button>
         </div>
       </div>
 
@@ -209,7 +142,7 @@ export function MyAccountView({
           <div className="border-b border-[#E5E2DC] pb-3">
             <h3 className="text-base font-semibold text-[#18181B]">Personal Details</h3>
             <p className="text-xs text-[#57534E]">
-              Your email ID is synced from login; enter or update your name, 10-digit mobile number, emergency contact, and payment handle below.
+              Your email ID is synced from login; edit your name, 10-digit mobile number, emergency contact, and payment handle below.
             </p>
           </div>
 
@@ -222,15 +155,6 @@ export function MyAccountView({
           {savedNotice && (
             <div role="status" className="p-3 bg-[#15803D]/10 border border-[#15803D]/30 rounded-lg text-xs text-[#15803D]">
               {savedNotice}
-            </div>
-          )}
-
-          {otpPreview && (
-            <div className="p-3 bg-[#FAF9F6] border border-[#1D4ED8]/35 rounded-lg text-xs text-[#18181B]">
-              <strong>Preview SMS Code (Dev Mode):</strong>{' '}
-              <span className="font-mono font-semibold text-[#1D4ED8] tracking-widest">
-                {otpPreview}
-              </span>
             </div>
           )}
 
@@ -268,82 +192,27 @@ export function MyAccountView({
                 className="w-full px-3 py-2 text-sm font-mono bg-[#F4F2EE] text-[#57534E] border border-[#E5E2DC] rounded-lg cursor-not-allowed"
               />
             </div>
-          </div>
 
-          {/* 10-Digit Mobile + OTP Verification */}
-          <div className="p-4 bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label htmlFor="acct-phone" className="text-xs font-medium text-[#18181B] inline-flex items-center gap-1">
-                <Phone className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
-                <span>10-Digit Mobile Number</span>
+            <div className="sm:col-span-2">
+              <label htmlFor="acct-phone" className="block text-xs font-medium text-[#57534E] mb-1">
+                <span className="inline-flex items-center gap-1">
+                  <Phone className="w-3.5 h-3.5 text-[#15803D]" aria-hidden="true" />
+                  10-Digit Mobile Number
+                </span>
               </label>
-              {isCurrentPhoneAlreadyVerified || isNewPhoneVerified ? (
-                <span className="inline-flex items-center gap-1 text-xs font-medium text-[#15803D]">
-                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                  OTP Verified
-                </span>
-              ) : (
-                <span className="text-xs text-[#B45309] font-medium">
-                  OTP verification required
-                </span>
-              )}
-            </div>
-
-            <div className="flex flex-col sm:flex-row gap-2">
               <input
                 id="acct-phone"
                 type="tel"
                 inputMode="numeric"
                 maxLength={10}
+                required
                 value={phone}
-                onChange={(e) => {
-                  const digits = normalizePhone10(e.target.value).slice(0, 10);
-                  setPhone(digits);
-                  if (digits !== verifiedNewPhone) {
-                    setPhoneProofToken(null);
-                    setVerifiedNewPhone(null);
-                  }
-                }}
+                onChange={(e) => setPhone(normalizePhone10(e.target.value).slice(0, 10))}
                 placeholder="Enter exact 10-digit mobile number"
-                className="flex-1 px-3 py-2 text-sm font-mono bg-white border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                className="w-full px-3 py-2 text-sm font-mono bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
               />
-              {needsPhoneOtpVerification && (
-                <button
-                  type="button"
-                  onClick={handleSendOtp}
-                  disabled={sendingOtp || !isValidPhone10(cleanPhone)}
-                  className="px-4 py-2 text-xs font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] disabled:opacity-50 whitespace-nowrap"
-                >
-                  {sendingOtp ? 'Sending...' : otpChallengeId ? 'Resend OTP' : 'Send OTP'}
-                </button>
-              )}
             </div>
 
-            {needsPhoneOtpVerification && otpChallengeId && (
-              <div className="flex flex-col sm:flex-row gap-2">
-                <input
-                  id="acct-phone-otp"
-                  type="text"
-                  inputMode="numeric"
-                  maxLength={6}
-                  value={otpInput}
-                  onChange={(e) => setOtpInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                  placeholder="Enter 6-digit OTP"
-                  className="flex-1 px-3 py-2 text-sm font-mono tracking-widest bg-white border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
-                />
-                <button
-                  type="button"
-                  onClick={handleVerifyOtp}
-                  disabled={verifyingOtp || otpInput.length !== 6}
-                  className="px-4 py-2 text-xs font-medium bg-[#15803D] text-white rounded-lg hover:bg-[#166534] disabled:opacity-50 whitespace-nowrap"
-                >
-                  {verifyingOtp ? 'Verifying...' : 'Verify OTP'}
-                </button>
-              </div>
-            )}
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
               <label htmlFor="acct-emergency" className="block text-xs font-medium text-[#57534E] mb-1">
                 <span className="inline-flex items-center gap-1">
@@ -354,6 +223,7 @@ export function MyAccountView({
               <input
                 id="acct-emergency"
                 type="text"
+                required
                 maxLength={120}
                 value={emergencyContact}
                 onChange={(e) => setEmergencyContact(e.target.value)}
@@ -372,6 +242,7 @@ export function MyAccountView({
               <input
                 id="acct-payment"
                 type="text"
+                required
                 maxLength={80}
                 value={paymentHandle}
                 onChange={(e) => setPaymentHandle(e.target.value)}
@@ -384,7 +255,7 @@ export function MyAccountView({
           <div className="flex justify-end pt-2">
             <button
               type="submit"
-              disabled={saving || needsPhoneOtpVerification}
+              disabled={saving}
               className="inline-flex items-center gap-1.5 px-5 py-2.5 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors disabled:opacity-50 min-h-[40px]"
             >
               <Save className="w-3.5 h-3.5" aria-hidden="true" />
@@ -414,9 +285,9 @@ export function MyAccountView({
                 </span>
               </div>
               <div className="flex items-center justify-between py-1.5">
-                <span>10-Digit Mobile OTP</span>
-                <span className={profile.phoneVerified ? 'font-medium text-[#15803D]' : 'font-medium text-[#B45309]'}>
-                  {profile.phoneVerified && profile.phone ? `Verified (${profile.phone})` : 'Pending'}
+                <span>10-Digit Mobile Number</span>
+                <span className={profile.phone && isValidPhone10(profile.phone) ? 'font-medium text-[#15803D]' : 'font-medium text-[#B45309]'}>
+                  {profile.phone && isValidPhone10(profile.phone) ? profile.phone : 'Not set'}
                 </span>
               </div>
             </div>
