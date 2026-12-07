@@ -5,11 +5,15 @@ import type {
   ExpenseCategory,
   ExpenseShare,
   MemberBalance,
+  MemberRole,
+  MemberStatus,
   RouteStop,
   SettlementRecord,
   SettlementTransfer,
+  Trip,
   TripAnalytics,
   TripMember,
+  TripStatus,
 } from '../types/trip';
 
 const CURRENCY_CONFIG: Record<CurrencyCode, { locale: string; symbol: string; decimals: number }> = {
@@ -390,4 +394,92 @@ export function reorderStops(
   const [moved] = ordered.splice(fromIndex, 1);
   ordered.splice(toIndex, 0, moved);
   return normalizeStopSequence(ordered);
+}
+
+/**
+ * Resolves a user's membership status for a trip using trip-level UID arrays
+ * and (when available) the live TripMember document.
+ */
+export function getUserMembershipStatusForTrip(
+  trip: Pick<Trip, 'leftUids' | 'removedUids'>,
+  uid: string,
+  memberDoc?: Pick<TripMember, 'status'> | null,
+): MemberStatus {
+  if (memberDoc) return memberDoc.status;
+  if (trip.removedUids?.includes(uid)) return 'removed';
+  if (trip.leftUids?.includes(uid)) return 'left';
+  return 'active';
+}
+
+export interface TripMembershipPermissions {
+  isActiveInTrip: boolean;
+  isViewOnlyMember: boolean;
+  canEditTripContent: boolean;
+  isActiveAdmin: boolean;
+  canRejoinOwnTrip: boolean;
+  canDeleteOwnTripFromDashboard: boolean;
+}
+
+/**
+ * Computes deterministic capabilities for the signed-in user within a trip:
+ * - Left or removed members are strictly view-only in Itinerary, Expenses, and trip mutations.
+ * - Left or removed members can Rejoin (while trip is active) or Delete from their own dashboard forever.
+ * - Admin powers require the user to be currently active in the trip.
+ */
+export function getTripMembershipPermissions(params: {
+  tripStatus: TripStatus;
+  memberStatus: MemberStatus;
+  memberRole: MemberRole | null;
+  isCreator: boolean;
+}): TripMembershipPermissions {
+  const isActiveInTrip = params.memberStatus === 'active';
+  const isViewOnlyMember = !isActiveInTrip;
+  const isTripActive = params.tripStatus === 'active';
+  const isActiveAdmin =
+    isActiveInTrip && (params.isCreator || params.memberRole === 'admin');
+
+  return {
+    isActiveInTrip,
+    isViewOnlyMember,
+    canEditTripContent: isTripActive && isActiveInTrip,
+    isActiveAdmin,
+    canRejoinOwnTrip: isTripActive && isViewOnlyMember,
+    canDeleteOwnTripFromDashboard: isViewOnlyMember,
+  };
+}
+
+/**
+ * Computes what an active Trip Admin can do to a target member row:
+ * - Admin can only promote/demote members who are currently active in the trip (never left/removed).
+ * - Admin can only remove active non-creator, non-self members (never rejoin them).
+ */
+export function getAdminTargetMemberControls(params: {
+  isActorActiveAdmin: boolean;
+  isTripEditable: boolean;
+  actorUid: string;
+  tripCreatorUid: string;
+  target: Pick<TripMember, 'uid' | 'status'>;
+}): {
+  canChangeRole: boolean;
+  canRemove: boolean;
+  canAdminRejoin: false;
+} {
+  const isTargetCreator = params.target.uid === params.tripCreatorUid;
+  const isTargetSelf = params.target.uid === params.actorUid;
+  const isTargetActive = params.target.status === 'active';
+
+  return {
+    canChangeRole:
+      params.isActorActiveAdmin &&
+      params.isTripEditable &&
+      !isTargetCreator &&
+      isTargetActive,
+    canRemove:
+      params.isActorActiveAdmin &&
+      params.isTripEditable &&
+      !isTargetCreator &&
+      !isTargetSelf &&
+      isTargetActive,
+    canAdminRejoin: false,
+  };
 }

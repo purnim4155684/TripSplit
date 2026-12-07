@@ -296,7 +296,7 @@ export function loadDemoWorkspace(): DemoWorkspaceState {
     const raw = window.localStorage.getItem(DEMO_STORAGE_KEY);
     if (!raw) return createInitialDemoWorkspace();
     const parsed = JSON.parse(raw) as DemoWorkspaceState;
-    if (!parsed || !Array.isArray(parsed.bundles) || parsed.bundles.length === 0) {
+    if (!parsed || !Array.isArray(parsed.bundles)) {
       return createInitialDemoWorkspace();
     }
     return parsed;

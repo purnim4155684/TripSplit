@@ -1,10 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
-import { CheckCircle2, ShieldAlert, Sparkles, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import type {
   CurrencyCode,
   Expense,
   ExpenseCategory,
-  ExpenseDecisionAnalysis,
   SplitType,
   TripMember,
 } from '../types/trip';
@@ -72,11 +71,6 @@ export function ExpenseModal({
   const [overrideIds, setOverrideIds] = useState<string[]>([]);
   const [exactAmounts, setExactAmounts] = useState<Record<string, string>>({});
 
-  // Gemini Decisions API triage state
-  const [analyzing, setAnalyzing] = useState(false);
-  const [analysis, setAnalysis] = useState<ExpenseDecisionAnalysis | null>(null);
-  const [analysisError, setAnalysisError] = useState<string | null>(null);
-
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
@@ -99,8 +93,6 @@ export function ExpenseModal({
   // Reset or populate form when opened
   useEffect(() => {
     if (!isOpen) return;
-    setAnalysis(null);
-    setAnalysisError(null);
     setSubmitError(null);
 
     if (initialExpense) {
@@ -200,39 +192,6 @@ export function ExpenseModal({
     );
   }
 
-  async function handleSmartAnalyze() {
-    if (!title.trim()) {
-      setAnalysisError('Enter an expense title first so Gemini Decision 1 can analyze it.');
-      return;
-    }
-    setAnalyzing(true);
-    setAnalysisError(null);
-    try {
-      const res = await fetch('/api/decisions/analyze-expense', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          title: title.trim(),
-          notes: notes.trim(),
-          amountMajor: Number(amountInput) || null,
-          currency,
-          participantCount: selectedIds.length,
-          totalMemberCount: members.length,
-          isFixedAdvance,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Expense analysis failed.');
-      }
-      setAnalysis(data as ExpenseDecisionAnalysis);
-    } catch (err) {
-      setAnalysisError(err instanceof Error ? err.message : 'Unable to analyze expense.');
-    } finally {
-      setAnalyzing(false);
-    }
-  }
-
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setSubmitError(null);
@@ -321,22 +280,11 @@ export function ExpenseModal({
             </div>
           )}
 
-          {/* Title + Smart Decisions API Button */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="exp-title" className="block text-xs font-medium text-[#57534E]">
-                Expense Title
-              </label>
-              <button
-                type="button"
-                onClick={handleSmartAnalyze}
-                disabled={analyzing}
-                className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8] hover:text-[#1E3A8A] disabled:opacity-50"
-              >
-                <Sparkles className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{analyzing ? 'Analyzing...' : 'Smart Categorize & Check'}</span>
-              </button>
-            </div>
+          {/* Expense Title */}
+          <div className="space-y-1.5">
+            <label htmlFor="exp-title" className="block text-xs font-medium text-[#57534E]">
+              Expense Title
+            </label>
             <input
               id="exp-title"
               type="text"
@@ -346,46 +294,6 @@ export function ExpenseModal({
               placeholder="e.g. Jaipur Hotel Booking or Chokhi Dhani Dinner"
               className="w-full px-3.5 py-2.5 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
             />
-
-            {analysisError && (
-              <p className="text-xs text-[#B91C1C]" role="alert">
-                {analysisError}
-              </p>
-            )}
-
-            {analysis && (
-              <div className="p-3.5 bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg space-y-2 text-xs">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    {analysis.isSharedGroupExpense ? (
-                      <CheckCircle2 className="w-4 h-4 text-[#15803D]" aria-hidden="true" />
-                    ) : (
-                      <ShieldAlert className="w-4 h-4 text-[#B91C1C]" aria-hidden="true" />
-                    )}
-                    <span className="font-semibold text-[#18181B]">
-                      {analysis.isSharedGroupExpense
-                        ? 'Likely Shared Group Expense'
-                        : 'Possible Personal Purchase'}
-                    </span>
-                    <span className="font-mono tabular-nums text-[#57534E]">
-                      ({Math.round(analysis.sharedConfidence * 100)}% confidence)
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setCategory(analysis.suggestedCategory)}
-                    className="px-2.5 py-1 text-xs font-medium bg-[#1D4ED8] text-white rounded hover:bg-[#1E3A8A]"
-                  >
-                    Apply &ldquo;{CATEGORY_LABELS[analysis.suggestedCategory]}&rdquo; (
-                    {Math.round(analysis.categoryConfidence * 100)}%)
-                  </button>
-                </div>
-                <p className="text-[#57534E]">
-                  Review tier: <strong className="text-[#18181B]">{analysis.reviewLevelLabel}</strong>
-                </p>
-              </div>
-            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">

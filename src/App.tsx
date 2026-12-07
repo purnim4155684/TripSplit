@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  updateProfile,
   type User,
 } from 'firebase/auth';
 import {
@@ -14,37 +16,44 @@ import {
   LogIn,
   LogOut,
   Map as MapIcon,
-  Plus,
   Receipt,
   ShieldCheck,
+  UserCircle,
   Users,
   Wallet,
 } from 'lucide-react';
 import { auth, googleProvider } from './lib/firebase';
 import {
-  addCloudMember,
+  clearOtpSession,
+  fetchOtpSession,
+  updateServerVerifiedPhone,
+  type VerifiedOtpAccountSummary,
+} from './lib/authApi';
+import {
   createCloudExpense,
   createCloudTrip,
   deleteCloudExpense,
   deleteCloudSettlement,
+  deleteCloudTripFromDashboard,
   ensureUserProfile,
   joinCloudTripByCode,
   leaveCloudTrip,
   recordCloudSettlement,
+  rejoinCloudTrip,
   removeCloudMember,
-  seedStarterTripForUser,
   subscribeTripDetails,
+  subscribeUserActivities,
+  subscribeUserProfile,
   subscribeUserTrips,
   syncCloudStops,
   updateCloudExpense,
-  updateCloudMember,
+  updateCloudMemberRole,
   updateCloudStop,
   updateCloudTripSettings,
   updateCloudTripStatus,
-  updateOwnMemberContact,
+  updateMyAccountProfile,
 } from './lib/firestoreTrips';
 import {
-  createInitialDemoWorkspace,
   DEMO_USER_UID,
   loadDemoWorkspace,
   saveDemoWorkspace,
@@ -54,7 +63,7 @@ import {
 import type {
   CurrencyCode,
   Expense,
-  MemberRole,
+  MemberStatus,
   RouteStop,
   SettlementRecord,
   TravelMode,
@@ -63,13 +72,20 @@ import type {
   TripLogAction,
   TripMember,
   TripStatus,
+  UserActivity,
+  UserProfile,
 } from './types/trip';
 import {
   buildTripAnalytics,
   formatMoney,
   formatMoneyPrecise,
+  getTripMembershipPermissions,
+  getUserMembershipStatusForTrip,
   normalizeStopSequence,
 } from './utils/finance';
+import { requiresAccountOnboarding } from './utils/account';
+import { AuthScreen } from './components/AuthScreen';
+import { MyAccountView } from './components/MyAccountView';
 import { UserDashboardView } from './components/UserDashboardView';
 import { RoutePlannerView } from './components/RoutePlannerView';
 import { ExpensesView } from './components/ExpensesView';
@@ -80,13 +96,47 @@ import { ExpenseModal } from './components/ExpenseModal';
 import { SettlementModal } from './components/SettlementModal';
 import { CreateTripModal, JoinTripModal, TripSettingsModal } from './components/TripModals';
 
-type ActiveTab = 'dashboard' | 'itinerary' | 'expenses' | 'balances' | 'members' | 'settlement';
+type ActiveTab =
+  | 'dashboard'
+  | 'itinerary'
+  | 'expenses'
+  | 'balances'
+  | 'members'
+  | 'settlement'
+  | 'account';
+
+const DEMO_PROFILE_STORAGE_KEY = 'tripsplit_demo_profile_v1';
+
+function loadInitialDemoProfile(): UserProfile {
+  try {
+    const raw = localStorage.getItem(DEMO_PROFILE_STORAGE_KEY);
+    if (raw) {
+      return JSON.parse(raw) as UserProfile;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    uid: DEMO_USER_UID,
+    displayName: 'Aman Verma',
+    email: 'aman@tripsplit.demo',
+    phone: null,
+    phoneVerified: false,
+    emergencyContact: null,
+    paymentHandle: null,
+    hasPassword: true,
+    authProviders: ['password', 'phone-otp'],
+    onboardingCompleted: true,
+    tripIds: ['demo_rajasthan_2026'],
+    deletedTripIds: [],
+    updatedAt: new Date().toISOString(),
+  };
+}
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
-  const [quotaBannerVisible, setQuotaBannerVisible] = useState(false);
 
-  // Interactive Demo Mode (allows evaluators to test full app without Google OAuth)
+  // Interactive Demo Mode (only activated via ?demo=1 or ?autostart=1 URL param)
   const [demoMode, setDemoMode] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('autostart') === '1' || params.get('demo') === '1';
@@ -94,12 +144,32 @@ export default function App() {
   const [demoWorkspace, setDemoWorkspace] = useState<DemoWorkspaceState>(() =>
     loadDemoWorkspace(),
   );
+  const [demoProfile, setDemoProfile] = useState<UserProfile>(() => loadInitialDemoProfile());
+  const [demoActivities, setDemoActivities] = useState<UserActivity[]>([
+    {
+      id: 'demo_act_1',
+      action: 'account_registered',
+      summary: 'Signed in to local preview workspace.',
+      createdAt: new Date().toISOString(),
+    },
+  ]);
 
   // Auth & Per-User Cloud State
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [profileLoaded, setProfileLoaded] = useState(false);
+  const [userActivities, setUserActivities] = useState<UserActivity[]>([]);
   const [authError, setAuthError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
+
+  // Mobile + OTP verified server session (HttpOnly cookie)
+  const [otpVerifiedAccount, setOtpVerifiedAccount] = useState<VerifiedOtpAccountSummary | null>(
+    null,
+  );
+  const [otpUnlockPassword, setOtpUnlockPassword] = useState('');
+  const [otpUnlockError, setOtpUnlockError] = useState<string | null>(null);
+  const [otpUnlocking, setOtpUnlocking] = useState(false);
 
   const [cloudTrips, setCloudTrips] = useState<Trip[]>([]);
   const [tripsLoaded, setTripsLoaded] = useState(false);
@@ -133,12 +203,15 @@ export default function App() {
     }
   }, [demoMode, demoWorkspace]);
 
-  // Tier-1 / Tier-2 Google Maps Platform quota-exceeded event listener
   useEffect(() => {
-    const onQuota = () => setQuotaBannerVisible(true);
-    window.addEventListener('gmp-quota-exceeded', onQuota);
-    return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
-  }, []);
+    if (demoMode) {
+      try {
+        localStorage.setItem(DEMO_PROFILE_STORAGE_KEY, JSON.stringify(demoProfile));
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [demoMode, demoProfile]);
 
   // Detect ?join=CODE or ?autostart=1 query params
   useEffect(() => {
@@ -149,8 +222,19 @@ export default function App() {
     }
     if (params.get('autostart') === '1' || params.get('demo') === '1') {
       setDemoMode(true);
-      setActiveTab('itinerary');
+      setActiveTab('dashboard');
     }
+  }, []);
+
+  // Check if an HttpOnly Mobile OTP session cookie is active
+  useEffect(() => {
+    void fetchOtpSession()
+      .then((res) => {
+        if (res.authenticated && res.account) {
+          setOtpVerifiedAccount(res.account);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Auth listener & per-user Firestore profile bootstrap
@@ -160,10 +244,21 @@ export default function App() {
       setAuthReady(true);
       if (nextUser) {
         setDemoMode(false);
-        void ensureUserProfile(nextUser).catch((err) => {
-          setCloudError(err instanceof Error ? err.message : 'Unable to sync profile.');
-        });
+        setOtpVerifiedAccount(null);
+        setProfileLoaded(false);
+        void ensureUserProfile(nextUser)
+          .then((prof) => {
+            setUserProfile(prof);
+            setProfileLoaded(true);
+          })
+          .catch((err) => {
+            setCloudError(err instanceof Error ? err.message : 'Unable to sync profile.');
+            setProfileLoaded(true);
+          });
       } else {
+        setUserProfile(null);
+        setProfileLoaded(false);
+        setUserActivities([]);
         setCloudTrips([]);
         setTripsLoaded(false);
         setSelectedTripId(null);
@@ -176,9 +271,45 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Subscribe ONLY to signed-in user's own trips
+  // Live subscription to owner's private UserProfile & UserActivities
   useEffect(() => {
     if (!authReady || !user) return;
+    const unsubProfile = subscribeUserProfile(
+      user.uid,
+      (prof) => {
+        if (prof) setUserProfile(prof);
+        setProfileLoaded(true);
+      },
+      (err) => {
+        setCloudError(err.message);
+        setProfileLoaded(true);
+      },
+    );
+    const unsubActivities = subscribeUserActivities(
+      user.uid,
+      setUserActivities,
+      () => {},
+    );
+    return () => {
+      unsubProfile();
+      unsubActivities();
+    };
+  }, [authReady, user]);
+
+  const userProviderIds = useMemo(
+    () => (user?.providerData ?? []).map((p) => p.providerId).filter(Boolean),
+    [user],
+  );
+
+  // Enforce mandatory Post-Google Onboarding (10-digit OTP + Password setup) before Dashboard access
+  const needsOnboarding = useMemo(() => {
+    if (!user || !profileLoaded) return false;
+    return requiresAccountOnboarding(userProfile, userProviderIds);
+  }, [user, profileLoaded, userProfile, userProviderIds]);
+
+  // Subscribe ONLY to signed-in user's own trips once onboarding is complete
+  useEffect(() => {
+    if (!authReady || !user || !profileLoaded || needsOnboarding) return;
     setTripsLoaded(false);
     const unsub = subscribeUserTrips(
       user.uid,
@@ -196,25 +327,33 @@ export default function App() {
       },
     );
     return () => unsub();
-  }, [authReady, user]);
+  }, [authReady, user, profileLoaded, needsOnboarding]);
 
-  // If user arrives via ?join=CODE and signs in, open the Join modal automatically
+  // If user arrives via ?join=CODE and completes auth/onboarding, open Join modal automatically
   useEffect(() => {
-    if (authReady && user && initialJoinCode) {
+    if (authReady && user && profileLoaded && !needsOnboarding && initialJoinCode) {
       setJoinTripOpen(true);
     }
-  }, [authReady, user, initialJoinCode]);
+  }, [authReady, user, profileLoaded, needsOnboarding, initialJoinCode]);
+
+  const confirmedSelectedTripId = useMemo(
+    () =>
+      selectedTripId && cloudTrips.some((t) => t.id === selectedTripId)
+        ? selectedTripId
+        : null,
+    [selectedTripId, cloudTrips],
+  );
 
   // Subscribe to selected trip's members, stops, expenses, and settlements in Firestore
   useEffect(() => {
-    if (!authReady || !user || !selectedTripId) {
+    if (!authReady || !user || needsOnboarding || !confirmedSelectedTripId) {
       setCloudMembers([]);
       setCloudStops([]);
       setCloudExpenses([]);
       setCloudSettlements([]);
       return;
     }
-    const unsub = subscribeTripDetails(selectedTripId, {
+    const unsub = subscribeTripDetails(confirmedSelectedTripId, {
       onMembers: setCloudMembers,
       onStops: setCloudStops,
       onExpenses: setCloudExpenses,
@@ -222,7 +361,7 @@ export default function App() {
       onError: (err) => setCloudError(err.message),
     });
     return () => unsub();
-  }, [authReady, user, selectedTripId]);
+  }, [authReady, user, needsOnboarding, confirmedSelectedTripId]);
 
   const isDemoActive = !user && demoMode;
 
@@ -235,20 +374,40 @@ export default function App() {
     );
   }, [isDemoActive, demoWorkspace]);
 
+  const effectiveProfile: UserProfile = useMemo(() => {
+    if (isDemoActive) return demoProfile;
+    if (userProfile) return userProfile;
+    return {
+      uid: user?.uid ?? '',
+      displayName: user?.displayName ?? user?.email?.split('@')[0] ?? 'Traveler',
+      email: user?.email ?? null,
+      phone: null,
+      phoneVerified: false,
+      emergencyContact: null,
+      paymentHandle: null,
+      hasPassword: userProviderIds.includes('password'),
+      authProviders: userProviderIds,
+      onboardingCompleted: false,
+      tripIds: [],
+      deletedTripIds: [],
+      updatedAt: new Date().toISOString(),
+    };
+  }, [isDemoActive, demoProfile, userProfile, user, userProviderIds]);
+
   const displayUser = useMemo(() => {
     if (user) {
       return {
         uid: user.uid,
-        displayName: user.displayName ?? user.email ?? 'Traveler',
-        email: user.email ?? null,
+        displayName: effectiveProfile.displayName || user.displayName || user.email || 'Traveler',
+        email: effectiveProfile.email ?? user.email ?? null,
       };
     }
     return {
       uid: DEMO_USER_UID,
-      displayName: 'Aman Verma (Demo Admin)',
-      email: 'aman@tripsplit.demo',
+      displayName: demoProfile.displayName,
+      email: demoProfile.email,
     };
-  }, [user]);
+  }, [user, effectiveProfile, demoProfile]);
 
   const tripsList: Trip[] = useMemo(
     () => (isDemoActive ? demoWorkspace.bundles.map((b) => b.trip) : cloudTrips),
@@ -271,22 +430,56 @@ export default function App() {
   const activeStops = isDemoActive ? activeDemoBundle?.stops ?? [] : cloudStops;
   const activeExpenses = isDemoActive ? activeDemoBundle?.expenses ?? [] : cloudExpenses;
   const activeSettlements = isDemoActive ? activeDemoBundle?.settlements ?? [] : cloudSettlements;
+  const effectiveActivities = isDemoActive ? demoActivities : userActivities;
   const effectiveTripsLoaded = isDemoActive ? true : tripsLoaded;
 
   const currentActorMember = useMemo(
-    () => activeMembers.find((m) => m.uid === displayUser.uid) ?? activeMembers[0],
+    () => activeMembers.find((m) => m.uid === displayUser.uid),
     [activeMembers, displayUser.uid],
   );
 
-  const isCurrentUserAdmin = useMemo(() => {
-    if (!activeTrip) return false;
-    return (
-      activeTrip.createdBy === displayUser.uid ||
-      currentActorMember?.role === 'admin'
-    );
-  }, [displayUser.uid, activeTrip, currentActorMember]);
+  const memberStatusByTripId = useMemo(() => {
+    const map: Record<string, MemberStatus> = {};
+    for (const trip of tripsList) {
+      const liveMember =
+        trip.id === activeTrip?.id
+          ? currentActorMember
+          : isDemoActive
+            ? demoWorkspace.bundles
+                .find((b) => b.trip.id === trip.id)
+                ?.members.find((m) => m.uid === displayUser.uid)
+            : undefined;
+      map[trip.id] = getUserMembershipStatusForTrip(trip, displayUser.uid, liveMember);
+    }
+    return map;
+  }, [tripsList, activeTrip?.id, currentActorMember, isDemoActive, demoWorkspace, displayUser.uid]);
 
-  const isTripEditable = activeTrip?.status === 'active';
+  const currentUserMemberStatus: MemberStatus = activeTrip
+    ? memberStatusByTripId[activeTrip.id] ?? 'active'
+    : 'active';
+
+  const membershipPerms = useMemo(() => {
+    if (!activeTrip) {
+      return {
+        isActiveInTrip: false,
+        isViewOnlyMember: false,
+        canEditTripContent: false,
+        isActiveAdmin: false,
+        canRejoinOwnTrip: false,
+        canDeleteOwnTripFromDashboard: false,
+      };
+    }
+    return getTripMembershipPermissions({
+      tripStatus: activeTrip.status,
+      memberStatus: currentUserMemberStatus,
+      memberRole: currentActorMember?.role ?? null,
+      isCreator: activeTrip.createdBy === displayUser.uid,
+    });
+  }, [activeTrip, currentUserMemberStatus, currentActorMember?.role, displayUser.uid]);
+
+  const isCurrentUserAdmin = membershipPerms.isActiveAdmin;
+  const isTripEditable = membershipPerms.canEditTripContent;
+  const isViewOnlyMember = membershipPerms.isViewOnlyMember;
 
   const analytics = useMemo(
     () => buildTripAnalytics(activeMembers, activeExpenses, activeSettlements),
@@ -309,7 +502,7 @@ export default function App() {
             id: `demo_log_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
             action: logAction.action,
             actorUid: displayUser.uid,
-            actorName: 'Aman Verma',
+            actorName: demoProfile.displayName,
             summary: logAction.summary,
             targetMemberId: logAction.targetMemberId ?? null,
             createdAt: new Date().toISOString(),
@@ -320,13 +513,7 @@ export default function App() {
     });
   }
 
-  function handleResetDemo() {
-    const fresh = createInitialDemoWorkspace();
-    setDemoWorkspace(fresh);
-    saveDemoWorkspace(fresh);
-  }
-
-  async function handleSignIn() {
+  async function handleGoogleSignIn() {
     setAuthError(null);
     setCloudError(null);
     setSigningIn(true);
@@ -343,7 +530,7 @@ export default function App() {
           'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.',
         );
       } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-        setAuthError('Sign-in was cancelled before completing. Click Sign in with Google to try again.');
+        setAuthError('Sign-in was cancelled before completing. Click Continue with Google to try again.');
       } else if (code === 'auth/unauthorized-domain') {
         setAuthError(
           `This domain (${window.location.hostname}) is not authorized in Firebase Auth settings.`,
@@ -360,12 +547,98 @@ export default function App() {
 
   async function handleSignOut() {
     setCloudError(null);
+    setOtpVerifiedAccount(null);
+    await clearOtpSession();
     if (isDemoActive) {
       setDemoMode(false);
       setActiveTab('dashboard');
       return;
     }
+    setSelectedTripId(null);
     await signOut(auth);
+  }
+
+  async function handleSaveMyAccount(input: {
+    displayName: string;
+    phone: string | null;
+    phoneVerified: boolean;
+    phoneProofToken: string | null;
+    emergencyContact: string;
+    paymentHandle: string;
+  }) {
+    if (isDemoActive) {
+      const updated: UserProfile = {
+        ...demoProfile,
+        displayName: input.displayName.trim(),
+        phone: input.phone,
+        phoneVerified: input.phoneVerified,
+        emergencyContact: input.emergencyContact.trim() || null,
+        paymentHandle: input.paymentHandle.trim() || null,
+        updatedAt: new Date().toISOString(),
+      };
+      setDemoProfile(updated);
+      // Propagate to every trip bundle so Members tab shows updated details immediately
+      setDemoWorkspace((prev) => ({
+        ...prev,
+        bundles: prev.bundles.map((b) => ({
+          ...b,
+          members: b.members.map((m) =>
+            m.uid === DEMO_USER_UID
+              ? {
+                  ...m,
+                  displayName: updated.displayName,
+                  email: updated.email,
+                  phone: updated.phone,
+                  emergencyContact: updated.emergencyContact,
+                  paymentHandle: updated.paymentHandle,
+                }
+              : m,
+          ),
+        })),
+      }));
+      setDemoActivities((prev) => [
+        {
+          id: `demo_act_${Date.now().toString(36)}`,
+          action: 'profile_updated',
+          summary: `Updated personal details in My Account (${updated.displayName}${updated.phone ? `, ${updated.phone}` : ''}).`,
+          createdAt: new Date().toISOString(),
+        },
+        ...prev,
+      ]);
+      return;
+    }
+
+    if (!user) return;
+    setCloudError(null);
+
+    // If user verified a new 10-digit phone number, update server auth phone registry first
+    if (input.phone && input.phoneProofToken) {
+      const idToken = await user.getIdToken(true);
+      await updateServerVerifiedPhone(idToken, {
+        displayName: input.displayName,
+        phone: input.phone,
+        phoneProofToken: input.phoneProofToken,
+      });
+    }
+
+    if (input.displayName.trim() !== (user.displayName ?? '')) {
+      await updateProfile(user, { displayName: input.displayName.trim() });
+    }
+
+    const tripIds = Array.from(
+      new Set([...cloudTrips.map((t) => t.id), ...(userProfile?.tripIds ?? [])]),
+    );
+    await updateMyAccountProfile(
+      user,
+      {
+        displayName: input.displayName,
+        phone: input.phone,
+        phoneVerified: input.phoneVerified,
+        emergencyContact: input.emergencyContact,
+        paymentHandle: input.paymentHandle,
+      },
+      tripIds,
+    );
   }
 
   async function handleCreateTrip(input: {
@@ -399,8 +672,11 @@ export default function App() {
           {
             id: DEMO_USER_UID,
             uid: DEMO_USER_UID,
-            displayName: 'Aman Verma',
-            email: 'aman@tripsplit.demo',
+            displayName: demoProfile.displayName,
+            email: demoProfile.email,
+            phone: demoProfile.phone,
+            emergencyContact: demoProfile.emergencyContact,
+            paymentHandle: demoProfile.paymentHandle,
             role: 'admin',
             status: 'active',
             joinedAt: new Date().toISOString(),
@@ -438,8 +714,8 @@ export default function App() {
             id: `demo_log_${Date.now().toString(36)}`,
             action: 'trip_created',
             actorUid: DEMO_USER_UID,
-            actorName: 'Aman Verma',
-            summary: `Aman Verma created "${input.name.trim()}" (${input.origin.trim()} → ${input.destination.trim()}).`,
+            actorName: demoProfile.displayName,
+            summary: `${demoProfile.displayName} created "${input.name.trim()}" (${input.origin.trim()} → ${input.destination.trim()}).`,
             createdAt: new Date().toISOString(),
           },
         ],
@@ -454,20 +730,7 @@ export default function App() {
 
     if (!user) return;
     setCloudError(null);
-    const newId = await createCloudTrip(user, input);
-    setSelectedTripId(newId);
-    setActiveTab('itinerary');
-  }
-
-  async function handleSeedStarterTrip() {
-    if (isDemoActive) {
-      handleResetDemo();
-      setActiveTab('itinerary');
-      return;
-    }
-    if (!user) return;
-    setCloudError(null);
-    const newId = await seedStarterTripForUser(user);
+    const newId = await createCloudTrip(user, input, userProfile);
     setSelectedTripId(newId);
     setActiveTab('itinerary');
   }
@@ -477,7 +740,9 @@ export default function App() {
       const normalized = code.trim().toUpperCase();
       const found = demoWorkspace.bundles.find((b) => b.trip.joinCode === normalized);
       if (!found) {
-        throw new Error(`Demo mode only contains local trips (try code ${demoWorkspace.bundles[0]?.trip.joinCode ?? 'RAJ2026'}). Sign in with Google to join cloud trips.`);
+        throw new Error(
+          `Preview mode only contains local trips (try code ${demoWorkspace.bundles[0]?.trip.joinCode ?? 'RAJ2026'}). Sign in to join cloud trips.`,
+        );
       }
       setDemoWorkspace((prev) => ({ ...prev, selectedTripId: found.trip.id }));
       setActiveTab('itinerary');
@@ -485,7 +750,7 @@ export default function App() {
     }
     if (!user) return;
     setCloudError(null);
-    const joinedId = await joinCloudTripByCode(user, code);
+    const joinedId = await joinCloudTripByCode(user, code, userProfile);
     setInitialJoinCode('');
     setSelectedTripId(joinedId);
     setActiveTab('itinerary');
@@ -511,13 +776,13 @@ export default function App() {
         }),
         {
           action: 'trip_updated',
-          summary: `Aman Verma updated trip settings ("${patch.name}", ${patch.startDate} to ${patch.endDate}, ${patch.baseCurrency}).`,
+          summary: `${demoProfile.displayName} updated trip settings ("${patch.name}", ${patch.startDate} to ${patch.endDate}, ${patch.baseCurrency}).`,
         },
       );
       return;
     }
     if (!user) return;
-    await updateCloudTripSettings(activeTrip.id, user, patch);
+    await updateCloudTripSettings(activeTrip.id, user, patch, userProfile);
   }
 
   async function handleUpdateStops(nextStops: RouteStop[], removedIds: string[] = []) {
@@ -528,13 +793,13 @@ export default function App() {
         (b) => ({ ...b, stops: normalized }),
         {
           action: 'route_updated',
-          summary: `Aman Verma updated route (${normalized.length} stops: ${normalized.map((s) => s.name).join(' → ')}).`,
+          summary: `${demoProfile.displayName} updated route (${normalized.length} stops: ${normalized.map((s) => s.name).join(' → ')}).`,
         },
       );
       return;
     }
     if (!user) return;
-    await syncCloudStops(activeTrip.id, user, nextStops, removedIds);
+    await syncCloudStops(activeTrip.id, user, nextStops, removedIds, userProfile);
   }
 
   async function handleUpdateSingleStop(
@@ -560,14 +825,14 @@ export default function App() {
           action: 'route_updated',
           summary:
             patch.travelModeFromPrev !== undefined && Object.keys(patch).length === 1
-              ? `Aman Verma changed travel mode to ${patch.travelModeFromPrev} for ${stopName}.`
-              : `Aman Verma updated stop "${patch.name?.trim() || stopName}".`,
+              ? `${demoProfile.displayName} changed travel mode to ${patch.travelModeFromPrev} for ${stopName}.`
+              : `${demoProfile.displayName} updated stop "${patch.name?.trim() || stopName}".`,
         },
       );
       return;
     }
     if (!user) return;
-    await updateCloudStop(activeTrip.id, user, stopId, stopName, patch);
+    await updateCloudStop(activeTrip.id, user, stopId, stopName, patch, userProfile);
   }
 
   async function handleSubmitExpense(
@@ -588,7 +853,7 @@ export default function App() {
           }),
           {
             action: 'expense_updated',
-            summary: `Aman Verma updated "${expenseInput.title}" (${formatted}, split among ${expenseInput.shares.length}).`,
+            summary: `${demoProfile.displayName} updated "${expenseInput.title}" (${formatted}, split among ${expenseInput.shares.length}).`,
           },
         );
       } else {
@@ -602,7 +867,7 @@ export default function App() {
           (b) => ({ ...b, expenses: [created, ...b.expenses] }),
           {
             action: 'expense_added',
-            summary: `Aman Verma logged "${expenseInput.title}" (${formatted}, split among ${expenseInput.shares.length}).`,
+            summary: `${demoProfile.displayName} logged "${expenseInput.title}" (${formatted}, split among ${expenseInput.shares.length}).`,
           },
         );
       }
@@ -611,9 +876,16 @@ export default function App() {
 
     if (!user) return;
     if (editingExpenseId) {
-      await updateCloudExpense(activeTrip.id, user, editingExpenseId, expenseInput, formatted);
+      await updateCloudExpense(
+        activeTrip.id,
+        user,
+        editingExpenseId,
+        expenseInput,
+        formatted,
+        userProfile,
+      );
     } else {
-      await createCloudExpense(activeTrip.id, user, expenseInput, formatted);
+      await createCloudExpense(activeTrip.id, user, expenseInput, formatted, userProfile);
     }
   }
 
@@ -625,70 +897,24 @@ export default function App() {
         (b) => ({ ...b, expenses: b.expenses.filter((e) => e.id !== expenseId) }),
         {
           action: 'expense_deleted',
-          summary: `Aman Verma deleted expense "${exp?.title ?? 'Expense'}".`,
+          summary: `${demoProfile.displayName} deleted expense "${exp?.title ?? 'Expense'}".`,
         },
       );
       return;
     }
     if (!user) return;
-    await deleteCloudExpense(activeTrip.id, user, expenseId, exp?.title ?? 'Expense');
+    await deleteCloudExpense(activeTrip.id, user, expenseId, exp?.title ?? 'Expense', userProfile);
   }
 
-  async function handleAddMember(input: {
-    displayName: string;
-    role: MemberRole;
-    joinedAt: string;
-    phone?: string;
-    emergencyContact?: string;
-    paymentHandle?: string;
-  }) {
-    if (!activeTrip || !isTripEditable || !isCurrentUserAdmin) return;
-    if (isDemoActive) {
-      const id = `demo_mem_${Date.now().toString(36)}`;
-      const created: TripMember = {
-        id,
-        uid: id,
-        displayName: input.displayName.trim(),
-        email: null,
-        phone: input.phone ?? null,
-        emergencyContact: input.emergencyContact ?? null,
-        paymentHandle: input.paymentHandle ?? null,
-        role: input.role,
-        status: 'active',
-        joinedAt: input.joinedAt,
-        leftAt: null,
-      };
-      mutateDemoBundle(
-        (b) => ({ ...b, members: [...b.members, created] }),
-        {
-          action: 'member_added',
-          summary: `Aman Verma added ${created.displayName} (${created.role}) effective ${created.joinedAt.slice(0, 10)}.`,
-          targetMemberId: id,
-        },
-      );
-      return;
-    }
-    if (!user) return;
-    await addCloudMember(
-      activeTrip.id,
-      user,
-      input.displayName,
-      input.role,
-      input.joinedAt,
-      {
-        phone: input.phone,
-        emergencyContact: input.emergencyContact,
-        paymentHandle: input.paymentHandle,
-      },
-    );
-  }
-
-  async function handleUpdateMember(
+  async function handleUpdateMemberRole(
     memberId: string,
-    patch: Partial<Pick<TripMember, 'role' | 'status' | 'leftAt' | 'joinedAt'>>,
+    patch: Partial<Pick<TripMember, 'role' | 'joinedAt'>>,
   ) {
     if (!activeTrip || !isTripEditable || !isCurrentUserAdmin) return;
     const target = activeMembers.find((m) => m.id === memberId);
+    if (!target || target.status !== 'active' || target.uid === activeTrip.createdBy) {
+      return;
+    }
     if (isDemoActive) {
       mutateDemoBundle(
         (b) => ({
@@ -697,68 +923,43 @@ export default function App() {
         }),
         {
           action: 'member_updated',
-          summary: `Aman Verma updated ${target?.displayName ?? 'Member'}${patch.status === 'left' ? ` (marked left from ${patch.leftAt?.slice(0, 10) ?? ''})` : ''}.`,
+          summary: `${demoProfile.displayName} updated ${target.displayName}.`,
           targetMemberId: memberId,
         },
       );
       return;
     }
     if (!user) return;
-    await updateCloudMember(
+    await updateCloudMemberRole(
       activeTrip.id,
       user,
       memberId,
-      target?.displayName ?? 'Member',
+      target.displayName,
       patch,
+      userProfile,
     );
-  }
-
-  async function handleUpdateOwnContact(
-    memberId: string,
-    input: {
-      displayName: string;
-      phone: string;
-      emergencyContact: string;
-      paymentHandle: string;
-    },
-  ) {
-    if (!activeTrip || !isTripEditable) return;
-    if (isDemoActive) {
-      mutateDemoBundle(
-        (b) => ({
-          ...b,
-          members: b.members.map((m) =>
-            m.id === memberId
-              ? {
-                  ...m,
-                  displayName: input.displayName.trim() || m.displayName,
-                  phone: input.phone.trim() || null,
-                  emergencyContact: input.emergencyContact.trim() || null,
-                  paymentHandle: input.paymentHandle.trim() || null,
-                }
-              : m,
-          ),
-        }),
-        {
-          action: 'member_updated',
-          summary: `${input.displayName.trim()} updated their trip contact details.`,
-          targetMemberId: memberId,
-        },
-      );
-      return;
-    }
-    if (!user) return;
-    await updateOwnMemberContact(activeTrip.id, user, memberId, input);
   }
 
   async function handleLeaveTrip(memberId: string) {
     if (!activeTrip || !isTripEditable) return;
+    const isTripCreator = activeTrip.createdBy === displayUser.uid;
     if (isDemoActive) {
       mutateDemoBundle(
         (b) => ({
           ...b,
+          trip: {
+            ...b.trip,
+            leftUids: Array.from(new Set([...(b.trip.leftUids ?? []), displayUser.uid])),
+          },
           members: b.members.map((m) =>
-            m.id === memberId ? { ...m, status: 'left', leftAt: new Date().toISOString() } : m,
+            m.id === memberId
+              ? {
+                  ...m,
+                  status: 'left',
+                  leftAt: new Date().toISOString(),
+                  role: isTripCreator ? m.role : 'member',
+                }
+              : m,
           ),
         }),
         {
@@ -770,36 +971,97 @@ export default function App() {
       return;
     }
     if (!user) return;
-    await leaveCloudTrip(activeTrip.id, user, memberId);
+    await leaveCloudTrip(activeTrip.id, user, memberId, isTripCreator, userProfile);
   }
 
-  async function handleRemoveMember(
-    member: TripMember,
-    hasFinancialHistory: boolean,
-  ) {
+  async function handleRemoveMember(member: TripMember) {
     if (!activeTrip || !isTripEditable || !isCurrentUserAdmin) return;
+    if (
+      member.status !== 'active' ||
+      member.uid === activeTrip.createdBy ||
+      member.uid === displayUser.uid
+    ) {
+      return;
+    }
     if (isDemoActive) {
       mutateDemoBundle(
         (b) => ({
           ...b,
-          members: hasFinancialHistory
-            ? b.members.map((m) =>
-                m.id === member.id
-                  ? { ...m, status: 'removed', leftAt: m.leftAt ?? new Date().toISOString() }
-                  : m,
-              )
-            : b.members.filter((m) => m.id !== member.id),
+          trip: {
+            ...b.trip,
+            removedUids: Array.from(new Set([...(b.trip.removedUids ?? []), member.uid])),
+            leftUids: (b.trip.leftUids ?? []).filter((id) => id !== member.uid),
+          },
+          members: b.members.map((m) =>
+            m.id === member.id
+              ? {
+                  ...m,
+                  status: 'removed',
+                  role: 'member',
+                  leftAt: m.leftAt ?? new Date().toISOString(),
+                }
+              : m,
+          ),
         }),
         {
           action: 'member_removed',
-          summary: `Aman Verma removed ${member.displayName} from the trip.`,
+          summary: `${demoProfile.displayName} removed ${member.displayName} from the trip.`,
           targetMemberId: member.id,
         },
       );
       return;
     }
     if (!user) return;
-    await removeCloudMember(activeTrip.id, user, member, hasFinancialHistory);
+    await removeCloudMember(activeTrip.id, user, member, userProfile);
+  }
+
+  async function handleRejoinTrip(tripId: string) {
+    if (isDemoActive) {
+      setDemoWorkspace((prev) => ({
+        ...prev,
+        selectedTripId: tripId,
+        bundles: prev.bundles.map((b) => {
+          if (b.trip.id !== tripId) return b;
+          return {
+            ...b,
+            trip: {
+              ...b.trip,
+              leftUids: (b.trip.leftUids ?? []).filter((id) => id !== displayUser.uid),
+              removedUids: (b.trip.removedUids ?? []).filter((id) => id !== displayUser.uid),
+            },
+            members: b.members.map((m) =>
+              m.uid === displayUser.uid ? { ...m, status: 'active', leftAt: null } : m,
+            ),
+          };
+        }),
+      }));
+      return;
+    }
+    if (!user) return;
+    setCloudError(null);
+    await rejoinCloudTrip(tripId, user, userProfile);
+    setSelectedTripId(tripId);
+  }
+
+  async function handleDeleteTripFromDashboard(tripId: string) {
+    if (isDemoActive) {
+      setDemoWorkspace((prev) => {
+        const remaining = prev.bundles.filter((b) => b.trip.id !== tripId);
+        return {
+          bundles: remaining,
+          selectedTripId:
+            prev.selectedTripId === tripId ? remaining[0]?.trip.id ?? null : prev.selectedTripId,
+        };
+      });
+      return;
+    }
+    if (!user) return;
+    setCloudError(null);
+    if (selectedTripId === tripId) {
+      const nextTripId = cloudTrips.find((t) => t.id !== tripId)?.id ?? null;
+      setSelectedTripId(nextTripId);
+    }
+    await deleteCloudTripFromDashboard(tripId, user, userProfile);
   }
 
   async function handleRecordSettlement(input: {
@@ -832,13 +1094,13 @@ export default function App() {
         (b) => ({ ...b, settlements: [created, ...b.settlements] }),
         {
           action: 'settlement_recorded',
-          summary: `Aman Verma recorded en-route settlement: ${label}.`,
+          summary: `${demoProfile.displayName} recorded en-route settlement: ${label}.`,
         },
       );
       return;
     }
     if (!user) return;
-    await recordCloudSettlement(activeTrip.id, user, input, label);
+    await recordCloudSettlement(activeTrip.id, user, input, label, userProfile);
   }
 
   async function handleDeleteSettlement(settlementId: string) {
@@ -858,13 +1120,13 @@ export default function App() {
         (b) => ({ ...b, settlements: b.settlements.filter((s) => s.id !== settlementId) }),
         {
           action: 'settlement_deleted',
-          summary: `Aman Verma removed settlement entry (${label}).`,
+          summary: `${demoProfile.displayName} removed settlement entry (${label}).`,
         },
       );
       return;
     }
     if (!user) return;
-    await deleteCloudSettlement(activeTrip.id, user, settlementId, label);
+    await deleteCloudSettlement(activeTrip.id, user, settlementId, label, userProfile);
   }
 
   async function handleToggleTripStatus(nextStatus: TripStatus) {
@@ -881,13 +1143,13 @@ export default function App() {
         }),
         {
           action: 'trip_status_changed',
-          summary: `Aman Verma ${nextStatus === 'closed' ? 'closed and locked the trip for settlement' : 'reopened the trip ledger'}.`,
+          summary: `${demoProfile.displayName} ${nextStatus === 'closed' ? 'closed and locked the trip for settlement' : 'reopened the trip ledger'}.`,
         },
       );
       return;
     }
     if (!user) return;
-    await updateCloudTripStatus(activeTrip.id, user, nextStatus);
+    await updateCloudTripStatus(activeTrip.id, user, nextStatus, userProfile);
   }
 
   function handleCopyInviteLink() {
@@ -899,132 +1161,150 @@ export default function App() {
     });
   }
 
-  const quotaBanner = quotaBannerVisible && (
-    <div
-      role="alert"
-      className="bg-amber-50 border-b border-amber-200 text-amber-900 px-4 py-2.5 text-xs md:text-sm sticky top-0 z-50 shadow-sm flex flex-wrap items-center justify-between gap-2"
-    >
-      <span className="flex-1 text-center">
-        Google Maps Platform quota reached. If you are the app owner, visit{' '}
-        <a
-          href="https://developers.google.com/maps/ai/ai-studio?utm_campaign=gmp_mcp_codeassist_v1_aistudio#quota_exceeded_errors"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline font-semibold text-amber-950 hover:text-amber-800"
-        >
-          maps developer site
-        </a>{' '}
-        for instructions to update your account.
-      </span>
-      <button
-        type="button"
-        onClick={() => setQuotaBannerVisible(false)}
-        className="text-xs font-medium underline shrink-0"
-      >
-        Dismiss
-      </button>
-    </div>
-  );
+  async function handleOtpUnlockWithPassword(e: React.FormEvent) {
+    e.preventDefault();
+    if (!otpVerifiedAccount || !otpUnlockPassword) return;
+    setOtpUnlockError(null);
+    setOtpUnlocking(true);
+    try {
+      await signInWithEmailAndPassword(auth, otpVerifiedAccount.email, otpUnlockPassword);
+      setOtpUnlockPassword('');
+    } catch (err) {
+      setOtpUnlockError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to unlock cloud sync. Check your password or continue with Google.',
+      );
+    } finally {
+      setOtpUnlocking(false);
+    }
+  }
 
-  // 1. Auth Initialization Loading Screen (skipped if Demo Mode is already active via ?autostart=1)
-  if (!authReady && !demoMode) {
+  // 1. Auth Initialization Loading Screen
+  if ((!authReady || (user && !profileLoaded)) && !demoMode) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col">
-        {quotaBanner}
         <div className="flex-1 flex items-center justify-center p-6">
           <div className="text-center space-y-2">
             <div className="font-serif text-2xl font-semibold text-[#18181B]">TripSplit</div>
-            <p className="text-xs text-[#57534E]">Verifying your session...</p>
+            <p className="text-xs text-[#57534E]">Verifying your secure session...</p>
           </div>
         </div>
       </div>
     );
   }
 
-  // 2. Welcome & Sign-In Screen
-  if (!user && !demoMode) {
+  // 2. Mandatory Post-Google Onboarding Gate (10-digit Mobile OTP + Password Creation)
+  if (user && profileLoaded && needsOnboarding) {
+    return (
+      <AuthScreen
+        mode="google-onboarding"
+        onboardingUser={user}
+        authError={authError}
+        signingInGoogle={signingIn}
+        onGoogleSignIn={handleGoogleSignIn}
+        onOnboardingComplete={() => setActiveTab('dashboard')}
+        onOtpSessionSuccess={setOtpVerifiedAccount}
+        onSignOutOnboarding={handleSignOut}
+      />
+    );
+  }
+
+  // 3. Mobile + OTP Verified Session Unlock Screen (attaches Firestore Auth session cleanly)
+  if (!user && !demoMode && otpVerifiedAccount) {
     return (
       <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col">
-        {quotaBanner}
-
         <header className="border-b border-[#E5E2DC] bg-white">
           <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-            <div className="flex items-baseline gap-2.5 shrink-0">
-              <span className="font-serif text-xl sm:text-2xl font-semibold tracking-tight text-[#18181B]">
-                TripSplit
-              </span>
-              <span className="hidden sm:inline text-xs text-[#57534E]">Collaborative Travel Ledger</span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={handleSignIn}
-                disabled={signingIn}
-                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors whitespace-nowrap min-h-[40px] disabled:opacity-60"
-              >
-                <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>{signingIn ? 'Signing in...' : 'Sign in with Google'}</span>
-              </button>
-            </div>
+            <span className="font-serif text-xl sm:text-2xl font-semibold tracking-tight text-[#18181B]">
+              TripSplit
+            </span>
+            <button
+              type="button"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#57534E] border border-[#E5E2DC] rounded-lg hover:text-[#18181B]"
+            >
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
           </div>
         </header>
 
         <main className="flex-1 flex items-center justify-center px-4 py-12">
-          <div className="max-w-xl w-full bg-white border border-[#E5E2DC] rounded-xl p-8 sm:p-10 space-y-6">
-            <div className="space-y-3">
-              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#1D4ED8]">
+          <div className="max-w-md w-full bg-white border border-[#E5E2DC] rounded-xl p-6 sm:p-8 space-y-5">
+            <div className="space-y-1.5">
+              <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#15803D]">
                 <ShieldCheck className="w-4 h-4" aria-hidden="true" />
-                <span>Real-Time Multi-User Cloud Sync</span>
+                <span>Mobile OTP Verified ({otpVerifiedAccount.phone})</span>
               </div>
-              <h1 className="font-serif text-3xl sm:text-4xl font-semibold text-[#18181B] leading-tight">
-                Plan multi-stop trips and settle group expenses fairly.
+              <h1 className="font-serif text-2xl font-semibold text-[#18181B]">
+                Welcome back, {otpVerifiedAccount.displayName}
               </h1>
-              <p className="text-sm text-[#57534E] leading-relaxed">
-                Sign in with Google for real-time collaborative Firestore sync across your group to plan multi-stop routes, track late-joiner expense splits, and generate minimized settlements.
+              <p className="text-xs text-[#57534E]">
+                Your mobile number is verified for account <span className="font-mono">{otpVerifiedAccount.maskedEmail}</span>. Confirm your password or continue with Google once to connect live Firestore database sync.
               </p>
             </div>
 
-            {initialJoinCode && (
-              <div className="p-3.5 bg-[#FAF9F6] border border-[#1D4ED8]/30 rounded-lg text-xs text-[#18181B]">
-                Invite code <span className="font-mono font-semibold text-[#1D4ED8]">{initialJoinCode}</span> detected. Sign in below to join the trip ledger.
-              </div>
-            )}
-
-            {authError && (
+            {otpUnlockError && (
               <div role="alert" className="p-3 bg-[#B91C1C]/10 border border-[#B91C1C]/30 rounded-lg text-xs text-[#B91C1C]">
-                {authError}
+                {otpUnlockError}
               </div>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-[#E5E2DC] text-xs text-[#57534E]">
+            <form onSubmit={handleOtpUnlockWithPassword} className="space-y-3">
               <div>
-                <div className="font-semibold text-[#18181B] mb-0.5">Dynamic Routes</div>
-                <div>Mid-route stops, 6 travel modes &amp; Google Maps view</div>
+                <label htmlFor="otp-unlock-pwd" className="block text-xs font-medium text-[#57534E] mb-1">
+                  Account Password
+                </label>
+                <div className="relative">
+                  <KeyRound className="w-4 h-4 text-[#57534E] absolute left-3 top-1/2 -translate-y-1/2" aria-hidden="true" />
+                  <input
+                    id="otp-unlock-pwd"
+                    type="password"
+                    required
+                    value={otpUnlockPassword}
+                    onChange={(e) => setOtpUnlockPassword(e.target.value)}
+                    placeholder="Enter password to unlock cloud ledger"
+                    className="w-full pl-9 pr-3 py-2 text-sm bg-[#FAF9F6] border border-[#E5E2DC] rounded-lg focus:outline-none focus:border-[#1D4ED8]"
+                  />
+                </div>
               </div>
-              <div>
-                <div className="font-semibold text-[#18181B] mb-0.5">Date-Aware Splits</div>
-                <div>Late joiners &amp; early leavers handled automatically</div>
-              </div>
-              <div>
-                <div className="font-semibold text-[#18181B] mb-0.5">Smart Settlement</div>
-                <div>Category &amp; daily charts plus minimal debt transfers</div>
-              </div>
-            </div>
-
-            <div className="pt-2">
               <button
-                type="button"
-                onClick={handleSignIn}
-                disabled={signingIn}
-                className="w-full inline-flex items-center justify-center gap-2 px-5 py-3 text-sm font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors disabled:opacity-60 min-h-[44px]"
+                type="submit"
+                disabled={otpUnlocking}
+                className="w-full py-2.5 text-xs font-medium bg-[#18181B] text-white rounded-lg hover:bg-[#27272A] disabled:opacity-50 min-h-[40px]"
               >
-                <LogIn className="w-4 h-4" aria-hidden="true" />
-                <span>{signingIn ? 'Opening Google Sign-In...' : 'Sign in with Google'}</span>
+                {otpUnlocking ? 'Connecting Cloud Sync...' : 'Unlock Dashboard'}
               </button>
-            </div>
+            </form>
+
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={signingIn}
+              className="w-full inline-flex items-center justify-center gap-2 py-2.5 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] disabled:opacity-50 min-h-[40px]"
+            >
+              <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{signingIn ? 'Opening Google...' : 'Continue with Google'}</span>
+            </button>
           </div>
         </main>
       </div>
+    );
+  }
+
+  // 4. Welcome & Multi-Method Sign-In / Registration Screen
+  if (!user && !demoMode) {
+    return (
+      <AuthScreen
+        mode="auth"
+        initialJoinCode={initialJoinCode}
+        authError={authError}
+        signingInGoogle={signingIn}
+        onGoogleSignIn={handleGoogleSignIn}
+        onOnboardingComplete={() => setActiveTab('dashboard')}
+        onOtpSessionSuccess={setOtpVerifiedAccount}
+      />
     );
   }
 
@@ -1040,16 +1320,14 @@ export default function App() {
     { id: 'balances', label: 'Balances', icon: Wallet, requiresTrip: true },
     { id: 'members', label: 'Members', icon: Users, requiresTrip: true },
     { id: 'settlement', label: 'Settlement', icon: Calculator, requiresTrip: true },
+    { id: 'account', label: 'My Account', icon: UserCircle },
   ];
 
   return (
     <div className="min-h-screen bg-[#FAF9F6] text-[#18181B] flex flex-col pb-20 md:pb-10">
-      {quotaBanner}
-
-      {/* Strict 3-Zone Top Bar */}
+      {/* Top Bar */}
       <header className="sticky top-0 z-40 bg-[#FAF9F6]/95 backdrop-blur-xs border-b border-[#E5E2DC]">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
-          {/* Left: Brand Wordmark */}
           <div className="flex items-baseline gap-2.5 shrink-0">
             <span className="font-serif text-xl sm:text-2xl font-semibold tracking-tight text-[#18181B]">
               TripSplit
@@ -1059,7 +1337,7 @@ export default function App() {
             </span>
           </div>
 
-          {/* Center: 6 Single-Line Navigation Views (Desktop) */}
+          {/* 7 Single-Line Navigation Views (Identical labels on Desktop and Mobile) */}
           <nav
             aria-label="Primary sections"
             className="hidden md:flex items-center gap-1 p-1 bg-white border border-[#E5E2DC] rounded-lg"
@@ -1074,7 +1352,7 @@ export default function App() {
                   type="button"
                   disabled={disabled}
                   onClick={() => setActiveTab(item.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+                  className={`inline-flex items-center gap-1.5 px-2.5 lg:px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
                     isActive
                       ? 'bg-[#18181B] text-white'
                       : 'text-[#57534E] hover:text-[#18181B]'
@@ -1086,28 +1364,6 @@ export default function App() {
               );
             })}
           </nav>
-
-          {/* Right: 1 Primary CTA */}
-          <div className="shrink-0">
-            <button
-              type="button"
-              disabled={!activeTrip || !isTripEditable}
-              onClick={() => {
-                setEditingExpense(null);
-                setExpenseModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium bg-[#1D4ED8] text-white rounded-lg hover:bg-[#1E3A8A] transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed min-h-[40px]"
-            >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>
-                {!activeTrip
-                  ? 'Select Trip'
-                  : isTripEditable
-                    ? 'Add Expense'
-                    : 'Trip Closed'}
-              </span>
-            </button>
-          </div>
         </div>
       </header>
 
@@ -1142,10 +1398,14 @@ export default function App() {
 
             <div className="flex flex-wrap items-center gap-3">
               <h1 className="font-serif text-2xl sm:text-3xl font-semibold text-[#18181B] tracking-tight">
-                {activeTrip ? activeTrip.name : 'Your TripSplit Dashboard'}
+                {activeTab === 'account'
+                  ? 'My Account'
+                  : activeTrip
+                    ? activeTrip.name
+                    : 'Your TripSplit Dashboard'}
               </h1>
 
-              {tripsList.length > 0 && (
+              {tripsList.length > 0 && activeTab !== 'account' && (
                 <select
                   value={effectiveSelectedTripId ?? ''}
                   onChange={(e) => {
@@ -1170,7 +1430,7 @@ export default function App() {
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-            {activeTrip && (
+            {activeTrip && !isViewOnlyMember && (
               <button
                 type="button"
                 onClick={handleCopyInviteLink}
@@ -1188,52 +1448,12 @@ export default function App() {
 
             <button
               type="button"
-              onClick={() => setCreateTripOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#18181B] border border-[#E5E2DC] rounded-lg hover:bg-[#FAF9F6] whitespace-nowrap min-h-[34px]"
+              onClick={handleSignOut}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#57534E] border border-[#E5E2DC] rounded-lg hover:text-[#18181B] whitespace-nowrap min-h-[34px]"
             >
-              <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>New Trip</span>
+              <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{isDemoActive ? 'Exit Preview' : 'Sign Out'}</span>
             </button>
-
-            <button
-              type="button"
-              onClick={() => setJoinTripOpen(true)}
-              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-[#18181B] border border-[#E5E2DC] rounded-lg hover:bg-[#FAF9F6] whitespace-nowrap min-h-[34px]"
-            >
-              <KeyRound className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Join Code</span>
-            </button>
-
-            {isDemoActive ? (
-              <>
-                <button
-                  type="button"
-                  onClick={handleSignIn}
-                  disabled={signingIn}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#1D4ED8] border border-[#1D4ED8]/40 rounded-lg hover:bg-[#1D4ED8]/5 whitespace-nowrap min-h-[34px]"
-                >
-                  <LogIn className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>{signingIn ? 'Signing in...' : 'Sign in for Cloud Sync'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#57534E] border border-[#E5E2DC] rounded-lg hover:text-[#18181B] whitespace-nowrap min-h-[34px]"
-                >
-                  <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Exit Demo</span>
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={handleSignOut}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-[#57534E] border border-[#E5E2DC] rounded-lg hover:text-[#18181B] whitespace-nowrap min-h-[34px]"
-              >
-                <LogOut className="w-3.5 h-3.5" aria-hidden="true" />
-                <span>Sign Out</span>
-              </button>
-            )}
           </div>
         </div>
       </div>
@@ -1263,11 +1483,20 @@ export default function App() {
           <div className="bg-white border border-[#E5E2DC] rounded-xl p-10 text-center text-sm text-[#57534E]">
             Loading your trips from Firestore...
           </div>
+        ) : activeTab === 'account' ? (
+          <MyAccountView
+            profile={effectiveProfile}
+            activities={effectiveActivities}
+            isDemoMode={isDemoActive}
+            onSaveAccount={handleSaveMyAccount}
+          />
         ) : activeTab === 'dashboard' || !activeTrip ? (
           <UserDashboardView
             user={displayUser}
+            userProfile={effectiveProfile}
             trips={tripsList}
             selectedTripId={effectiveSelectedTripId}
+            memberStatusByTripId={memberStatusByTripId}
             isDemoMode={isDemoActive}
             onSelectTrip={(id, openItinerary) => {
               if (isDemoActive) {
@@ -1279,14 +1508,36 @@ export default function App() {
             }}
             onOpenCreateTrip={() => setCreateTripOpen(true)}
             onOpenJoinTrip={() => setJoinTripOpen(true)}
-            onSeedStarterTrip={handleSeedStarterTrip}
-            onResetDemo={handleResetDemo}
+            onOpenMyAccount={() => setActiveTab('account')}
+            onRejoinTrip={handleRejoinTrip}
+            onDeleteTripFromDashboard={handleDeleteTripFromDashboard}
           />
         ) : (
           <>
+            {isViewOnlyMember && (
+              <div
+                role="status"
+                className="mb-6 p-4 bg-white border border-[#B91C1C]/35 rounded-xl flex flex-wrap items-center justify-between gap-3"
+              >
+                <p className="text-xs sm:text-sm text-[#18181B]">
+                  <strong className="text-[#B91C1C]">View-Only Mode:</strong>{' '}
+                  {currentUserMemberStatus === 'removed'
+                    ? 'You were removed from this trip by an admin. Itinerary and Expenses are read-only.'
+                    : 'You left this trip. Itinerary and Expenses are read-only.'}{' '}
+                  Go to your Dashboard to rejoin or permanently delete this trip from your list.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('dashboard')}
+                  className="px-3.5 py-1.5 text-xs font-medium text-[#1D4ED8] border border-[#1D4ED8]/40 rounded-lg hover:bg-[#1D4ED8]/5 whitespace-nowrap"
+                >
+                  Open Dashboard
+                </button>
+              </div>
+            )}
+
             {activeTab === 'itinerary' && (
               <RoutePlannerView
-                tripName={activeTrip.name}
                 stops={activeStops}
                 isEditable={Boolean(isTripEditable)}
                 onUpdateStops={handleUpdateStops}
@@ -1321,11 +1572,12 @@ export default function App() {
                 currency={activeTrip.baseCurrency}
                 members={activeMembers}
                 balances={analytics.balances}
+                currentUid={displayUser.uid}
                 isEditable={Boolean(isTripEditable)}
                 isCurrentUserAdmin={isCurrentUserAdmin}
                 tripCreatorUid={activeTrip.createdBy}
-                onAddMember={handleAddMember}
-                onUpdateMember={handleUpdateMember}
+                onUpdateMember={handleUpdateMemberRole}
+                onRemoveMember={handleRemoveMember}
               />
             )}
 
@@ -1339,12 +1591,11 @@ export default function App() {
                 isEditable={Boolean(isTripEditable)}
                 isCurrentUserAdmin={isCurrentUserAdmin}
                 tripCreatorUid={activeTrip.createdBy}
-                onAddMember={handleAddMember}
-                onUpdateOwnContact={handleUpdateOwnContact}
+                onOpenMyAccount={() => setActiveTab('account')}
                 onLeaveTrip={handleLeaveTrip}
                 onRemoveMember={handleRemoveMember}
                 onUpdateMemberRole={(memberId, role) =>
-                  handleUpdateMember(memberId, { role })
+                  handleUpdateMemberRole(memberId, { role })
                 }
               />
             )}
@@ -1358,6 +1609,7 @@ export default function App() {
                 settlementRecords={activeSettlements}
                 analytics={analytics}
                 currentUid={displayUser.uid}
+                isEditable={Boolean(isTripEditable)}
                 isCurrentUserAdmin={isCurrentUserAdmin}
                 onOpenSettlementModal={(prefill) => {
                   setSettlementPrefill(prefill ?? null);
@@ -1371,10 +1623,10 @@ export default function App() {
         )}
       </main>
 
-      {/* Mobile Sticky Bottom Tab Navigation (< 15% viewport height) */}
+      {/* Mobile Sticky Bottom Tab Navigation (Exact same tab names as desktop) */}
       <nav
         aria-label="Mobile sections"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-[#E5E2DC] grid grid-cols-6 h-14"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 bg-white border-t border-[#E5E2DC] grid grid-cols-7 h-14"
       >
         {navItems.map((item) => {
           const Icon = item.icon;
@@ -1386,11 +1638,11 @@ export default function App() {
               type="button"
               disabled={disabled}
               onClick={() => setActiveTab(item.id)}
-              className={`flex flex-col items-center justify-center gap-0.5 px-0.5 text-[10px] leading-tight tracking-tight font-medium disabled:opacity-35 ${
+              className={`flex flex-col items-center justify-center gap-0.5 px-0.5 text-[9px] leading-tight tracking-tight font-medium disabled:opacity-35 ${
                 isActive ? 'text-[#1D4ED8]' : 'text-[#57534E]'
               }`}
             >
-              <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
               <span className="truncate max-w-full">{item.label}</span>
             </button>
           );
@@ -1441,7 +1693,7 @@ export default function App() {
         isOpen={createTripOpen}
         isSignedIn={Boolean(user) || isDemoActive}
         onClose={() => setCreateTripOpen(false)}
-        onSignIn={handleSignIn}
+        onSignIn={handleGoogleSignIn}
         onCreateTrip={handleCreateTrip}
       />
 
@@ -1450,7 +1702,7 @@ export default function App() {
         initialCode={initialJoinCode}
         isSignedIn={Boolean(user) || isDemoActive}
         onClose={() => setJoinTripOpen(false)}
-        onSignIn={handleSignIn}
+        onSignIn={handleGoogleSignIn}
         onJoinTrip={handleJoinTrip}
       />
     </div>

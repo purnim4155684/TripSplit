@@ -18,6 +18,7 @@ interface SettlementViewProps {
   settlementRecords: SettlementRecord[];
   analytics: TripAnalytics;
   currentUid: string;
+  isEditable: boolean;
   isCurrentUserAdmin: boolean;
   onOpenSettlementModal: (prefill?: {
     fromMemberId: string;
@@ -45,6 +46,7 @@ export function SettlementView({
   settlementRecords,
   analytics,
   currentUid,
+  isEditable,
   isCurrentUserAdmin,
   onOpenSettlementModal,
   onDeleteSettlement,
@@ -125,7 +127,7 @@ export function SettlementView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {status === 'active' && (
+          {isEditable && (
             <button
               type="button"
               onClick={() => onOpenSettlementModal()}
@@ -247,7 +249,7 @@ export function SettlementView({
                   <div className="text-lg font-mono tabular-nums font-semibold text-[#18181B]">
                     {formatMoneyPrecise(t.amountMinor, currency)}
                   </div>
-                  {status === 'active' && (
+                  {isEditable && (
                     <button
                       type="button"
                       onClick={() =>
@@ -280,7 +282,7 @@ export function SettlementView({
               Payments already made mid-trip are automatically deducted from the pending split above
             </p>
           </div>
-          {status === 'active' && (
+          {isEditable && (
             <button
               type="button"
               onClick={() => onOpenSettlementModal()}
@@ -294,7 +296,7 @@ export function SettlementView({
 
         {settlementRecords.length === 0 ? (
           <div className="p-6 text-center text-xs text-[#57534E]">
-            No en-route settlements recorded yet. Click <strong>Add Settlement</strong> above whenever a member pays another mid-trip.
+            No en-route settlements recorded yet.
           </div>
         ) : (
           <div className="divide-y divide-[#E5E2DC]">
@@ -302,7 +304,7 @@ export function SettlementView({
               const fromName = memberNames[rec.fromMemberId] ?? 'Member';
               const toName = memberNames[rec.toMemberId] ?? 'Member';
               const canDelete =
-                status === 'active' &&
+                isEditable &&
                 (isCurrentUserAdmin || rec.createdByUid === currentUid);
               return (
                 <div

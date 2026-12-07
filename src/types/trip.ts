@@ -15,6 +15,52 @@ export type MemberStatus = 'active' | 'left' | 'removed';
 export type SplitType = 'equal' | 'exact';
 export type TripStatus = 'active' | 'closed';
 
+export type UserActivityAction =
+  | 'account_registered'
+  | 'account_onboarding_completed'
+  | 'profile_updated'
+  | 'phone_verified'
+  | 'trip_created'
+  | 'trip_joined'
+  | 'trip_updated'
+  | 'trip_status_changed'
+  | 'trip_left'
+  | 'trip_rejoined'
+  | 'trip_deleted_from_dashboard'
+  | 'member_role_updated'
+  | 'member_removed'
+  | 'route_updated'
+  | 'expense_added'
+  | 'expense_updated'
+  | 'expense_deleted'
+  | 'settlement_recorded'
+  | 'settlement_deleted';
+
+export interface UserProfile {
+  uid: string;
+  displayName: string;
+  email: string | null;
+  phone: string | null;
+  phoneVerified: boolean;
+  emergencyContact: string | null;
+  paymentHandle: string | null;
+  hasPassword: boolean;
+  authProviders: string[];
+  onboardingCompleted: boolean;
+  tripIds: string[];
+  deletedTripIds: string[];
+  createdAt?: string;
+  updatedAt: string;
+}
+
+export interface UserActivity {
+  id: string;
+  action: UserActivityAction;
+  summary: string;
+  tripId?: string | null;
+  createdAt: string;
+}
+
 export interface Trip {
   id: string;
   name: string;
@@ -28,6 +74,8 @@ export interface Trip {
   createdBy: string;
   createdAt: string;
   closedAt?: string | null;
+  leftUids?: string[];
+  removedUids?: string[];
 }
 
 export interface TripMember {
@@ -133,26 +181,6 @@ export interface TripAnalytics {
   settlements: SettlementTransfer[];
 }
 
-export interface ExpenseDecisionAnalysis {
-  suggestedCategory: ExpenseCategory;
-  categoryConfidence: number;
-  categoryProbabilities: Record<string, number>;
-  isSharedGroupExpense: boolean;
-  sharedProbability: number;
-  sharedConfidence: number;
-  reviewLevelIndex: number;
-  reviewLevelLabel: string;
-  reviewNormalizedScore: number;
-}
-
-export interface StopSuggestion {
-  stopName: string;
-  placesToVisit: string[];
-  localFood: string[];
-  travelTip: string;
-  estimatedLegDuration: string;
-}
-
 export type TripLogAction =
   | 'trip_created'
   | 'trip_updated'
@@ -177,4 +205,3 @@ export interface TripLog {
   targetMemberId?: string | null;
   createdAt: string;
 }
-

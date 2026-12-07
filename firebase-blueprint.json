@@ -2,16 +2,60 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Owner-only private user profile linking Firebase Auth UID to display name, email, and joined trip IDs.",
+      "description": "Owner-only private user profile storing login email, verified 10-digit phone, emergency contact, payment handle, onboarding/provider flags, and joined trip IDs.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{10}$" },
+        "phoneVerified": { "type": "boolean" },
+        "emergencyContact": { "type": "string", "maxLength": 120 },
+        "paymentHandle": { "type": "string", "maxLength": 80 },
+        "hasPassword": { "type": "boolean" },
+        "authProviders": { "type": "array" },
+        "onboardingCompleted": { "type": "boolean" },
         "tripIds": { "type": "array" },
+        "deletedTripIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "displayName", "tripIds", "updatedAt"]
+    },
+    "UserActivity": {
+      "title": "UserActivity",
+      "description": "Immutable per-user activity audit trail stored persistently against the user account.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "enum": [
+            "account_registered",
+            "account_onboarding_completed",
+            "profile_updated",
+            "phone_verified",
+            "trip_created",
+            "trip_joined",
+            "trip_updated",
+            "trip_status_changed",
+            "trip_left",
+            "trip_rejoined",
+            "trip_deleted_from_dashboard",
+            "member_role_updated",
+            "member_removed",
+            "route_updated",
+            "expense_added",
+            "expense_updated",
+            "expense_deleted",
+            "settlement_recorded",
+            "settlement_deleted"
+          ]
+        },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["action", "summary", "createdAt"]
     },
     "Trip": {
       "title": "Trip",
@@ -28,6 +72,8 @@
         "joinCode": { "type": "string", "minLength": 4, "maxLength": 16, "pattern": "^[A-Z0-9]+$" },
         "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 },
         "memberUids": { "type": "array" },
+        "leftUids": { "type": "array" },
+        "removedUids": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "closedAt": { "type": "string", "format": "date-time" }
@@ -36,13 +82,13 @@
     },
     "TripMember": {
       "title": "TripMember",
-      "description": "A trip participant with role, active/left/removed status, login email, optional contact details, and join/exit timestamps.",
+      "description": "A trip participant with role, active/left/removed status, login email, owner-synced contact details, and join/exit timestamps.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
         "email": { "type": "string", "maxLength": 160 },
-        "phone": { "type": "string", "maxLength": 30 },
+        "phone": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{10}$" },
         "emergencyContact": { "type": "string", "maxLength": 120 },
         "paymentHandle": { "type": "string", "maxLength": 80 },
         "role": { "type": "string", "enum": ["admin", "member"] },
@@ -154,7 +200,11 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Owner-only private user profile storing joined trip IDs and user email."
+      "description": "Owner-only private user profile storing verified 10-digit phone, personal details, auth onboarding state, and trip IDs."
+    },
+    "/users/{userId}/activities/{activityId}": {
+      "schema": { "$ref": "#/entities/UserActivity" },
+      "description": "Owner-only immutable activity audit log recording every action performed by the user."
     },
     "/trips/{tripId}": {
       "schema": { "$ref": "#/entities/Trip" },
@@ -162,7 +212,7 @@
     },
     "/trips/{tripId}/members/{memberId}": {
       "schema": { "$ref": "#/entities/TripMember" },
-      "description": "Members of the trip with roles, contact details, and join/leave timestamps."
+      "description": "Members of the trip with roles, owner-only editable contact details, and join/leave timestamps."
     },
     "/trips/{tripId}/stops/{stopId}": {
       "schema": { "$ref": "#/entities/RouteStop" },

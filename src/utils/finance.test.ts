@@ -4,6 +4,9 @@ import {
   buildTripAnalytics,
   calculateMemberBalances,
   computeEqualSplitShares,
+  getAdminTargetMemberControls,
+  getTripMembershipPermissions,
+  getUserMembershipStatusForTrip,
   insertStopBetween,
   isMemberEligibleAt,
   reorderStops,
@@ -471,4 +474,106 @@ test('retrospective admin edit of earlier expense updates late-joiner balance cl
     0,
   );
 });
+
+test('left and removed members are strictly view-only in trip tabs and get Rejoin + Delete on dashboard', () => {
+  const leftPerms = getTripMembershipPermissions({
+    tripStatus: 'active',
+    memberStatus: 'left',
+    memberRole: 'admin',
+    isCreator: false,
+  });
+  assert.equal(leftPerms.isActiveInTrip, false);
+  assert.equal(leftPerms.isViewOnlyMember, true);
+  assert.equal(leftPerms.canEditTripContent, false);
+  assert.equal(leftPerms.isActiveAdmin, false);
+  assert.equal(leftPerms.canRejoinOwnTrip, true);
+  assert.equal(leftPerms.canDeleteOwnTripFromDashboard, true);
+
+  const removedPerms = getTripMembershipPermissions({
+    tripStatus: 'active',
+    memberStatus: 'removed',
+    memberRole: 'member',
+    isCreator: false,
+  });
+  assert.equal(removedPerms.isActiveInTrip, false);
+  assert.equal(removedPerms.isViewOnlyMember, true);
+  assert.equal(removedPerms.canEditTripContent, false);
+  assert.equal(removedPerms.isActiveAdmin, false);
+  assert.equal(removedPerms.canRejoinOwnTrip, true);
+  assert.equal(removedPerms.canDeleteOwnTripFromDashboard, true);
+
+  const closedLeftPerms = getTripMembershipPermissions({
+    tripStatus: 'closed',
+    memberStatus: 'left',
+    memberRole: 'member',
+    isCreator: false,
+  });
+  assert.equal(closedLeftPerms.canRejoinOwnTrip, false);
+  assert.equal(closedLeftPerms.canDeleteOwnTripFromDashboard, true);
+});
+
+test('admin can promote and remove active members, cannot make left/removed members admin, and can never rejoin them', () => {
+  const activeControls = getAdminTargetMemberControls({
+    isActorActiveAdmin: true,
+    isTripEditable: true,
+    actorUid: 'u_aman',
+    tripCreatorUid: 'u_aman',
+    target: { uid: 'u_riya', status: 'active' },
+  });
+  assert.equal(activeControls.canChangeRole, true);
+  assert.equal(activeControls.canRemove, true);
+  assert.equal(activeControls.canAdminRejoin, false);
+
+  const leftControls = getAdminTargetMemberControls({
+    isActorActiveAdmin: true,
+    isTripEditable: true,
+    actorUid: 'u_aman',
+    tripCreatorUid: 'u_aman',
+    target: { uid: 'u_karan', status: 'left' },
+  });
+  assert.equal(leftControls.canChangeRole, false);
+  assert.equal(leftControls.canRemove, false);
+  assert.equal(leftControls.canAdminRejoin, false);
+
+  const removedControls = getAdminTargetMemberControls({
+    isActorActiveAdmin: true,
+    isTripEditable: true,
+    actorUid: 'u_aman',
+    tripCreatorUid: 'u_aman',
+    target: { uid: 'u_karan', status: 'removed' },
+  });
+  assert.equal(removedControls.canChangeRole, false);
+  assert.equal(removedControls.canRemove, false);
+  assert.equal(removedControls.canAdminRejoin, false);
+
+  const creatorControls = getAdminTargetMemberControls({
+    isActorActiveAdmin: true,
+    isTripEditable: true,
+    actorUid: 'u_riya',
+    tripCreatorUid: 'u_aman',
+    target: { uid: 'u_aman', status: 'active' },
+  });
+  assert.equal(creatorControls.canChangeRole, false);
+  assert.equal(creatorControls.canRemove, false);
+});
+
+test('getUserMembershipStatusForTrip resolves left/removed status from trip arrays and live member doc', () => {
+  assert.equal(
+    getUserMembershipStatusForTrip({ leftUids: ['u1'], removedUids: [] }, 'u1'),
+    'left',
+  );
+  assert.equal(
+    getUserMembershipStatusForTrip({ leftUids: [], removedUids: ['u2'] }, 'u2'),
+    'removed',
+  );
+  assert.equal(
+    getUserMembershipStatusForTrip({ leftUids: [], removedUids: [] }, 'u3'),
+    'active',
+  );
+  assert.equal(
+    getUserMembershipStatusForTrip({ leftUids: [], removedUids: [] }, 'u3', { status: 'left' }),
+    'left',
+  );
+});
+
 

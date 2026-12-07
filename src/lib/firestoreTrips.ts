@@ -17,7 +17,7 @@ import {
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from './firebase';
-import { computeEqualSplitShares } from '../utils/finance';
+import { isValidPhone10 } from '../utils/account';
 import type {
   CurrencyCode,
   Expense,
@@ -30,6 +30,9 @@ import type {
   TripLogAction,
   TripMember,
   TripStatus,
+  UserActivity,
+  UserActivityAction,
+  UserProfile,
 } from '../types/trip';
 
 function makeId(prefix: string): string {
@@ -57,8 +60,13 @@ function toIsoString(val: unknown): string {
   return new Date().toISOString();
 }
 
-function getActorName(user: User): string {
-  return (user.displayName || user.email?.split('@')[0] || 'Traveler').slice(0, 80);
+function getActorName(user: User, profile?: UserProfile | null): string {
+  return (
+    profile?.displayName ||
+    user.displayName ||
+    user.email?.split('@')[0] ||
+    'Traveler'
+  ).slice(0, 80);
 }
 
 function buildLogDoc(
@@ -66,45 +74,382 @@ function buildLogDoc(
   action: TripLogAction,
   summary: string,
   targetMemberId?: string | null,
+  profile?: UserProfile | null,
 ) {
   return {
     action,
     actorUid: user.uid,
-    actorName: getActorName(user),
+    actorName: getActorName(user, profile),
     summary: summary.slice(0, 300),
     targetMemberId: targetMemberId ?? null,
     createdAt: serverTimestamp(),
   };
 }
 
-export async function ensureUserProfile(user: User): Promise<void> {
+function buildUserActivityDoc(
+  action: UserActivityAction,
+  summary: string,
+  tripId?: string | null,
+) {
+  return {
+    action,
+    summary: summary.slice(0, 300),
+    tripId: tripId ?? null,
+    createdAt: serverTimestamp(),
+  };
+}
+
+function parseUserProfileDoc(uid: string, data: Record<string, unknown>): UserProfile {
+  return {
+    uid: String(data.uid ?? uid),
+    displayName: String(data.displayName ?? 'Traveler'),
+    email: typeof data.email === 'string' ? data.email : null,
+    phone: typeof data.phone === 'string' && isValidPhone10(data.phone) ? data.phone : null,
+    phoneVerified: Boolean(data.phoneVerified),
+    emergencyContact:
+      typeof data.emergencyContact === 'string' ? data.emergencyContact : null,
+    paymentHandle: typeof data.paymentHandle === 'string' ? data.paymentHandle : null,
+    hasPassword: Boolean(data.hasPassword),
+    authProviders: Array.isArray(data.authProviders)
+      ? data.authProviders.map(String)
+      : [],
+    onboardingCompleted: Boolean(data.onboardingCompleted),
+    tripIds: Array.isArray(data.tripIds) ? data.tripIds.map(String) : [],
+    deletedTripIds: Array.isArray(data.deletedTripIds)
+      ? data.deletedTripIds.map(String)
+      : [],
+    createdAt: data.createdAt ? toIsoString(data.createdAt) : undefined,
+    updatedAt: toIsoString(data.updatedAt),
+  };
+}
+
+export async function recordUserActivity(
+  uid: string,
+  action: UserActivityAction,
+  summary: string,
+  tripId?: string | null,
+): Promise<void> {
+  try {
+    await setDoc(
+      doc(db, 'users', uid, 'activities', makeId('act')),
+      buildUserActivityDoc(action, summary, tripId),
+    );
+  } catch (err) {
+    // Non-fatal fallback log; do not mask primary operation
+    console.error('Failed to record user activity:', err);
+  }
+}
+
+export async function ensureUserProfile(user: User): Promise<UserProfile> {
   const ref = doc(db, 'users', user.uid);
   try {
-    const displayName = getActorName(user);
-    const email = user.email ? user.email.slice(0, 160) : null;
     const existing = await getDoc(ref);
+    const providerIds = (user.providerData ?? [])
+      .map((p) => p.providerId)
+      .filter((id): id is string => Boolean(id));
+    const hasPasswordProvider = providerIds.includes('password');
+    const displayName = getActorName(user);
+    const email = user.email ? user.email.toLowerCase().slice(0, 160) : null;
+
     if (!existing.exists()) {
-      await setDoc(ref, {
+      const payload = {
         uid: user.uid,
         displayName,
         email,
+        phone: null,
+        phoneVerified: false,
+        emergencyContact: null,
+        paymentHandle: null,
+        hasPassword: hasPasswordProvider,
+        authProviders: providerIds.slice(0, 5),
+        onboardingCompleted: false,
         tripIds: [],
+        deletedTripIds: [],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      };
+      await setDoc(ref, payload);
+      return {
+        uid: user.uid,
+        displayName,
+        email,
+        phone: null,
+        phoneVerified: false,
+        emergencyContact: null,
+        paymentHandle: null,
+        hasPassword: hasPasswordProvider,
+        authProviders: providerIds.slice(0, 5),
+        onboardingCompleted: false,
+        tripIds: [],
+        deletedTripIds: [],
+        updatedAt: new Date().toISOString(),
+      };
+    }
+
+    const current = parseUserProfileDoc(user.uid, existing.data() as Record<string, unknown>);
+    const mergedProviders = Array.from(new Set([...current.authProviders, ...providerIds])).slice(0, 5);
+    const nextHasPassword = current.hasPassword || hasPasswordProvider;
+
+    const patch: Record<string, unknown> = {
+      authProviders: mergedProviders,
+      hasPassword: nextHasPassword,
+      updatedAt: serverTimestamp(),
+    };
+    if (!current.email && email) {
+      patch.email = email;
+    }
+
+    await setDoc(ref, patch, { merge: true });
+    return {
+      ...current,
+      email: current.email ?? email,
+      authProviders: mergedProviders,
+      hasPassword: nextHasPassword,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+  }
+}
+
+export async function completeUserRegistrationProfile(
+  user: User,
+  input: {
+    displayName: string;
+    phone: string;
+    authProviders: string[];
+    isPostGoogleOnboarding: boolean;
+  },
+): Promise<void> {
+  const ref = doc(db, 'users', user.uid);
+  const cleanName = input.displayName.trim().slice(0, 80) || getActorName(user);
+  const email = user.email ? user.email.toLowerCase().slice(0, 160) : null;
+  const cleanPhone = input.phone.trim();
+  if (!isValidPhone10(cleanPhone)) {
+    throw new Error('Phone number must be exactly 10 digits.');
+  }
+
+  try {
+    const existing = await getDoc(ref);
+    const batch = writeBatch(db);
+    const providers = Array.from(
+      new Set([
+        ...(existing.exists() && Array.isArray(existing.data()?.authProviders)
+          ? (existing.data()?.authProviders as unknown[]).map(String)
+          : []),
+        ...input.authProviders,
+      ]),
+    ).slice(0, 5);
+
+    if (!existing.exists()) {
+      batch.set(ref, {
+        uid: user.uid,
+        displayName: cleanName,
+        email,
+        phone: cleanPhone,
+        phoneVerified: true,
+        emergencyContact: null,
+        paymentHandle: null,
+        hasPassword: true,
+        authProviders: providers,
+        onboardingCompleted: true,
+        tripIds: [],
+        deletedTripIds: [],
+        createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
-      await setDoc(
+      batch.set(
         ref,
         {
-          displayName,
-          email,
+          displayName: cleanName,
+          ...(existing.data()?.email ? {} : { email }),
+          phone: cleanPhone,
+          phoneVerified: true,
+          hasPassword: true,
+          authProviders: providers,
+          onboardingCompleted: true,
           updatedAt: serverTimestamp(),
         },
         { merge: true },
       );
     }
+
+    batch.set(
+      doc(db, 'users', user.uid, 'activities', makeId('act')),
+      buildUserActivityDoc(
+        input.isPostGoogleOnboarding ? 'account_onboarding_completed' : 'account_registered',
+        input.isPostGoogleOnboarding
+          ? `Completed Google account security setup with verified mobile ${cleanPhone} and password login.`
+          : `Registered new TripSplit account (${email ?? cleanPhone}) with OTP-verified mobile ${cleanPhone}.`,
+      ),
+    );
+    await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
   }
+}
+
+export async function updateMyAccountProfile(
+  user: User,
+  input: {
+    displayName: string;
+    phone: string | null;
+    phoneVerified: boolean;
+    emergencyContact: string;
+    paymentHandle: string;
+  },
+  userTripIds: string[],
+): Promise<void> {
+  const cleanName = input.displayName.trim().slice(0, 80) || getActorName(user);
+  const email = user.email ? user.email.toLowerCase().slice(0, 160) : null;
+  const cleanPhone = input.phone && isValidPhone10(input.phone) ? input.phone.trim() : null;
+  const cleanEmergency = input.emergencyContact.trim()
+    ? input.emergencyContact.trim().slice(0, 120)
+    : null;
+  const cleanPayment = input.paymentHandle.trim()
+    ? input.paymentHandle.trim().slice(0, 80)
+    : null;
+
+  try {
+    // 1. Update owner's private users/{uid} document + log user activity
+    const userRef = doc(db, 'users', user.uid);
+    const existingSnap = await getDoc(userRef);
+    const batch = writeBatch(db);
+
+    if (!existingSnap.exists()) {
+      batch.set(userRef, {
+        uid: user.uid,
+        displayName: cleanName,
+        email,
+        phone: cleanPhone,
+        phoneVerified: Boolean(cleanPhone && input.phoneVerified),
+        emergencyContact: cleanEmergency,
+        paymentHandle: cleanPayment,
+        hasPassword: true,
+        authProviders: ['password'],
+        onboardingCompleted: Boolean(cleanPhone && input.phoneVerified),
+        tripIds: userTripIds.slice(0, 50),
+        deletedTripIds: [],
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      batch.set(
+        userRef,
+        {
+          displayName: cleanName,
+          ...(existingSnap.data()?.email ? {} : { email }),
+          phone: cleanPhone,
+          phoneVerified: Boolean(cleanPhone && input.phoneVerified),
+          emergencyContact: cleanEmergency,
+          paymentHandle: cleanPayment,
+          updatedAt: serverTimestamp(),
+        },
+        { merge: true },
+      );
+    }
+
+    batch.set(
+      doc(db, 'users', user.uid, 'activities', makeId('act')),
+      buildUserActivityDoc(
+        'profile_updated',
+        `Updated personal details in My Account (name: ${cleanName}${cleanPhone ? `, mobile: ${cleanPhone}` : ''}${cleanPayment ? `, payment: ${cleanPayment}` : ''}).`,
+      ),
+    );
+    await batch.commit();
+
+    // 2. Propagate updated personal details to the user's own TripMember record in every trip
+    //    so all other trip members see the updated details immediately in the Members tab.
+    const uniqueTripIds = Array.from(new Set(userTripIds));
+    for (const tripId of uniqueTripIds) {
+      try {
+        const memRef = doc(db, 'trips', tripId, 'members', user.uid);
+        const memSnap = await getDoc(memRef);
+        if (!memSnap.exists()) continue;
+        const memData = memSnap.data();
+        const memEmail =
+          typeof memData.email === 'string' && memData.email.length > 0
+            ? memData.email
+            : email;
+
+        await setDoc(
+          memRef,
+          {
+            displayName: cleanName,
+            email: memEmail,
+            phone: cleanPhone,
+            emergencyContact: cleanEmergency,
+            paymentHandle: cleanPayment,
+          },
+          { merge: true },
+        );
+      } catch (syncErr) {
+        // Continue syncing remaining trips even if one trip was deleted/inaccessible
+        console.warn(`Skipped member sync for trip ${tripId}:`, syncErr);
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `users/${user.uid}`);
+  }
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  onProfile: (profile: UserProfile | null) => void,
+  onError: (err: Error) => void,
+): Unsubscribe {
+  return onSnapshot(
+    doc(db, 'users', uid),
+    (snap) => {
+      if (!snap.exists()) {
+        onProfile(null);
+        return;
+      }
+      onProfile(parseUserProfileDoc(uid, snap.data() as Record<string, unknown>));
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.GET, `users/${uid}`);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
+}
+
+export function subscribeUserActivities(
+  uid: string,
+  onActivities: (activities: UserActivity[]) => void,
+  onError: (err: Error) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, 'users', uid, 'activities'),
+    orderBy('createdAt', 'desc'),
+    limit(100),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items: UserActivity[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          action: (data.action ?? 'profile_updated') as UserActivityAction,
+          summary: String(data.summary ?? ''),
+          tripId: typeof data.tripId === 'string' ? data.tripId : null,
+          createdAt: toIsoString(data.createdAt),
+        };
+      });
+      onActivities(items);
+    },
+    (error) => {
+      try {
+        handleFirestoreError(error, OperationType.LIST, `users/${uid}/activities`);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    },
+  );
 }
 
 export function subscribeUserTrips(
@@ -117,26 +462,45 @@ export function subscribeUserTrips(
     where('memberUids', 'array-contains', uid),
     limit(25),
   );
+  const confirmedTripIds = new Set<string>();
+
   return onSnapshot(
     q,
+    { includeMetadataChanges: true },
     (snapshot) => {
-      const list: Trip[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          name: String(data.name ?? ''),
-          origin: String(data.origin ?? ''),
-          destination: String(data.destination ?? ''),
-          startDate: String(data.startDate ?? ''),
-          endDate: String(data.endDate ?? ''),
-          baseCurrency: (data.baseCurrency ?? 'INR') as CurrencyCode,
-          status: (data.status ?? 'active') as TripStatus,
-          joinCode: String(data.joinCode ?? ''),
-          createdBy: String(data.createdBy ?? ''),
-          createdAt: toIsoString(data.createdAt),
-          closedAt: data.closedAt ? toIsoString(data.closedAt) : null,
-        };
-      });
+      const presentIds = new Set(snapshot.docs.map((d) => d.id));
+      for (const id of Array.from(confirmedTripIds)) {
+        if (!presentIds.has(id)) {
+          confirmedTripIds.delete(id);
+        }
+      }
+      for (const d of snapshot.docs) {
+        if (!d.metadata.hasPendingWrites) {
+          confirmedTripIds.add(d.id);
+        }
+      }
+
+      const list: Trip[] = snapshot.docs
+        .filter((d) => !d.metadata.hasPendingWrites || confirmedTripIds.has(d.id))
+        .map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            name: String(data.name ?? ''),
+            origin: String(data.origin ?? ''),
+            destination: String(data.destination ?? ''),
+            startDate: String(data.startDate ?? ''),
+            endDate: String(data.endDate ?? ''),
+            baseCurrency: (data.baseCurrency ?? 'INR') as CurrencyCode,
+            status: (data.status ?? 'active') as TripStatus,
+            joinCode: String(data.joinCode ?? ''),
+            createdBy: String(data.createdBy ?? ''),
+            createdAt: toIsoString(data.createdAt),
+            closedAt: data.closedAt ? toIsoString(data.closedAt) : null,
+            leftUids: Array.isArray(data.leftUids) ? data.leftUids.map(String) : [],
+            removedUids: Array.isArray(data.removedUids) ? data.removedUids.map(String) : [],
+          };
+        });
       list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
       onTrips(list);
     },
@@ -338,11 +702,13 @@ export async function createCloudTrip(
     baseCurrency: CurrencyCode;
     initialTravelMode: RouteStop['travelModeFromPrev'];
   },
+  profile?: UserProfile | null,
 ): Promise<string> {
   const tripId = makeId('trip');
   const joinCode = makeJoinCode();
-  const displayName = getActorName(user);
+  const displayName = getActorName(user, profile);
   const tripName = input.name.trim().slice(0, 120);
+  const validPhone = profile?.phone && isValidPhone10(profile.phone) ? profile.phone : null;
 
   try {
     const batch1 = writeBatch(db);
@@ -357,16 +723,18 @@ export async function createCloudTrip(
       joinCode,
       createdBy: user.uid,
       memberUids: [user.uid],
+      leftUids: [],
+      removedUids: [],
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
     batch1.set(doc(db, 'trips', tripId, 'members', user.uid), {
       uid: user.uid,
       displayName,
-      email: user.email ? user.email.slice(0, 160) : null,
-      phone: null,
-      emergencyContact: null,
-      paymentHandle: null,
+      email: user.email ? user.email.toLowerCase().slice(0, 160) : null,
+      phone: validPhone,
+      emergencyContact: profile?.emergencyContact ?? null,
+      paymentHandle: profile?.paymentHandle ?? null,
       role: 'admin',
       status: 'active',
       joinedAt: new Date().toISOString(),
@@ -384,11 +752,18 @@ export async function createCloudTrip(
       {
         uid: user.uid,
         displayName,
-        email: user.email ? user.email.slice(0, 160) : null,
         tripIds: arrayUnion(tripId),
         updatedAt: serverTimestamp(),
       },
       { merge: true },
+    );
+    batch1.set(
+      doc(db, 'users', user.uid, 'activities', makeId('act')),
+      buildUserActivityDoc(
+        'trip_created',
+        `Created trip "${tripName}" (${input.origin.trim()} → ${input.destination.trim()}).`,
+        tripId,
+      ),
     );
     await batch1.commit();
 
@@ -427,6 +802,7 @@ export async function createCloudTrip(
         'trip_created',
         `${displayName} created "${tripName}" (${input.origin.trim()} → ${input.destination.trim()}).`,
         user.uid,
+        profile,
       ),
     );
     await batch2.commit();
@@ -437,279 +813,57 @@ export async function createCloudTrip(
   }
 }
 
-/**
- * Explicitly seeds a personal copy of the "Rajasthan Winter Circuit" starter trip
- * into Firestore owned by the logged-in user, including members, stops, expenses, and logs.
- */
-export async function seedStarterTripForUser(user: User): Promise<string> {
-  const tripId = makeId('trip');
-  const joinCode = makeJoinCode();
-  const ownerName = getActorName(user);
-  const tripName = 'Rajasthan Winter Circuit';
-
-  try {
-    const batch1 = writeBatch(db);
-    batch1.set(doc(db, 'trips', tripId), {
-      name: tripName,
-      origin: 'New Delhi',
-      destination: 'Udaipur',
-      startDate: '2026-12-01',
-      endDate: '2026-12-06',
-      baseCurrency: 'INR',
-      status: 'active',
-      joinCode,
-      createdBy: user.uid,
-      memberUids: [user.uid],
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-    batch1.set(doc(db, 'trips', tripId, 'members', user.uid), {
-      uid: user.uid,
-      displayName: ownerName,
-      email: user.email ? user.email.slice(0, 160) : null,
-      phone: null,
-      emergencyContact: null,
-      paymentHandle: null,
-      role: 'admin',
-      status: 'active',
-      joinedAt: '2026-12-01T08:00:00.000Z',
-      leftAt: null,
-      createdAt: serverTimestamp(),
-    });
-    batch1.set(doc(db, 'joinCodes', joinCode), {
-      tripId,
-      tripName,
-      createdBy: user.uid,
-      createdAt: serverTimestamp(),
-    });
-    batch1.set(
-      doc(db, 'users', user.uid),
-      {
-        uid: user.uid,
-        displayName: ownerName,
-        email: user.email ? user.email.slice(0, 160) : null,
-        tripIds: arrayUnion(tripId),
-        updatedAt: serverTimestamp(),
-      },
-      { merge: true },
-    );
-    await batch1.commit();
-
-    const batch2 = writeBatch(db);
-
-    const extraMembers: Array<{ id: string; displayName: string; joinedAt: string }> = [
-      { id: 'riya', displayName: 'Riya Sharma', joinedAt: '2026-12-01T08:05:00.000Z' },
-      { id: 'karan', displayName: 'Karan Mehta', joinedAt: '2026-12-01T08:10:00.000Z' },
-      { id: 'neha', displayName: 'Neha Gupta', joinedAt: '2026-12-04T09:00:00.000Z' },
-    ];
-    for (const m of extraMembers) {
-      batch2.set(doc(db, 'trips', tripId, 'members', m.id), {
-        uid: m.id,
-        displayName: m.displayName,
-        role: 'member',
-        status: 'active',
-        joinedAt: m.joinedAt,
-        leftAt: null,
-        createdAt: serverTimestamp(),
-      });
-    }
-
-    const stops: Omit<RouteStop, 'id'>[] = [
-      {
-        name: 'New Delhi',
-        type: 'origin',
-        order: 0,
-        arrivalAt: '2026-12-01T06:00',
-        departureAt: '2026-12-01T06:45',
-        durationLabel: 'Departure hub',
-        travelModeFromPrev: null,
-        notes: 'Meet at New Delhi Railway Station, Ajmeri Gate side.',
-        lat: 28.6139,
-        lng: 77.209,
-      },
-      {
-        name: 'Jaipur',
-        type: 'stop',
-        order: 1,
-        arrivalAt: '2026-12-01T11:30',
-        departureAt: '2026-12-03T09:00',
-        durationLabel: '2 nights',
-        travelModeFromPrev: 'train',
-        notes: 'Amer Fort morning visit, Johari Bazaar & Chokhi Dhani dinner.',
-        lat: 26.9124,
-        lng: 75.7873,
-      },
-      {
-        name: 'Ajmer',
-        type: 'stop',
-        order: 2,
-        arrivalAt: '2026-12-03T11:30',
-        departureAt: '2026-12-03T15:30',
-        durationLabel: '4 hrs stopover',
-        travelModeFromPrev: 'car',
-        notes: 'Added mid-trip on Day 3 for Ana Sagar Lake & lunch stop.',
-        lat: 26.4499,
-        lng: 74.6399,
-      },
-      {
-        name: 'Pushkar',
-        type: 'stop',
-        order: 3,
-        arrivalAt: '2026-12-03T16:15',
-        departureAt: '2026-12-05T08:00',
-        durationLabel: '2 nights',
-        travelModeFromPrev: 'car',
-        notes: 'Neha joins on Day 4 morning. Sunset at Savitri Hill & scooter loop.',
-        lat: 26.4897,
-        lng: 74.5511,
-      },
-      {
-        name: 'Udaipur',
-        type: 'destination',
-        order: 4,
-        arrivalAt: '2026-12-05T15:00',
-        departureAt: '2026-12-06T19:00',
-        durationLabel: '1 night',
-        travelModeFromPrev: 'bus',
-        notes: 'City Palace, Lake Pichola boat ride, and end-of-trip settlement.',
-        lat: 24.5854,
-        lng: 73.7125,
-      },
-    ];
-    for (const s of stops) {
-      batch2.set(doc(db, 'trips', tripId, 'stops', makeId('stop')), {
-        ...s,
-        updatedAt: serverTimestamp(),
-      });
-    }
-
-    const initialThree = [user.uid, 'riya', 'karan'];
-    const allFour = [user.uid, 'riya', 'karan', 'neha'];
-    const starterExpenses = [
-      {
-        title: 'Delhi to Jaipur Train Tickets (Fixed)',
-        amountMinor: 360000,
-        category: 'transport',
-        occurredAt: '2026-12-01T06:30:00.000Z',
-        paidByMemberId: 'karan',
-        splitType: 'equal',
-        shares: computeEqualSplitShares(360000, initialThree),
-        isFixedAdvance: true,
-        adminOverrideMemberIds: [],
-        notes: 'Booked in advance for the initial three travelers.',
-      },
-      {
-        title: 'Jaipur Heritage Haveli (Advance Booking)',
-        amountMinor: 900000,
-        category: 'stay',
-        occurredAt: '2026-12-01T12:00:00.000Z',
-        paidByMemberId: user.uid,
-        splitType: 'equal',
-        shares: computeEqualSplitShares(900000, initialThree),
-        isFixedAdvance: true,
-        adminOverrideMemberIds: [],
-        notes: 'Pre-booked 2-night stay; excludes Day 4 late joiner Neha.',
-      },
-      {
-        title: 'Chokhi Dhani Traditional Dinner',
-        amountMinor: 240000,
-        category: 'food',
-        occurredAt: '2026-12-02T20:30:00.000Z',
-        paidByMemberId: 'riya',
-        splitType: 'equal',
-        shares: computeEqualSplitShares(240000, initialThree),
-        isFixedAdvance: false,
-        adminOverrideMemberIds: [],
-        notes: 'Day 2 dinner in Jaipur.',
-      },
-      {
-        title: 'Pushkar Scooter Rental (4 Riders)',
-        amountMinor: 120000,
-        category: 'transport',
-        occurredAt: '2026-12-04T11:30:00.000Z',
-        paidByMemberId: 'karan',
-        splitType: 'equal',
-        shares: computeEqualSplitShares(120000, allFour),
-        isFixedAdvance: false,
-        adminOverrideMemberIds: [],
-        notes: 'Neha joined Day 4 morning and is included in this split.',
-      },
-      {
-        title: 'Lake Pichola Boat & Sunset Cafe',
-        amountMinor: 200000,
-        category: 'activities',
-        occurredAt: '2026-12-05T17:15:00.000Z',
-        paidByMemberId: 'neha',
-        splitType: 'equal',
-        shares: computeEqualSplitShares(200000, allFour),
-        isFixedAdvance: false,
-        adminOverrideMemberIds: [],
-        notes: 'Shared evening across all four members.',
-      },
-    ];
-    for (const exp of starterExpenses) {
-      batch2.set(doc(db, 'trips', tripId, 'expenses', makeId('exp')), {
-        ...exp,
-        createdByUid: user.uid,
-        createdAt: serverTimestamp(),
-      });
-    }
-
-    batch2.set(
-      doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        user,
-        'trip_created',
-        `${ownerName} created starter trip "${tripName}" with 4 members, 5 route stops, and 5 ledger entries.`,
-        user.uid,
-      ),
-    );
-    batch2.set(
-      doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        user,
-        'member_added',
-        `${ownerName} added Riya Sharma, Karan Mehta, and Day-4 late joiner Neha Gupta to the group roster.`,
-        'neha',
-      ),
-    );
-
-    await batch2.commit();
-    return tripId;
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `trips/${tripId}`);
-  }
-}
-
-export async function joinCloudTripByCode(user: User, rawCode: string): Promise<string> {
+export async function joinCloudTripByCode(
+  user: User,
+  rawCode: string,
+  profile?: UserProfile | null,
+): Promise<string> {
   const code = rawCode.trim().toUpperCase();
   if (!/^[A-Z0-9]{4,16}$/.test(code)) {
     throw new Error('Please enter a valid alphanumeric join code (e.g. TRP4K9A2).');
   }
 
   let tripId: string;
+  let tripName = code;
   try {
     const codeSnap = await getDoc(doc(db, 'joinCodes', code));
     if (!codeSnap.exists()) {
       throw new Error(`No active trip found for join code "${code}".`);
     }
     tripId = String(codeSnap.data().tripId);
+    tripName = String(codeSnap.data().tripName ?? code);
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('No active trip')) throw err;
     handleFirestoreError(err, OperationType.GET, `joinCodes/${code}`);
   }
 
   try {
+    const userSnap = await getDoc(doc(db, 'users', user.uid));
+    const userData = userSnap.data() as Record<string, unknown> | undefined;
+    const deletedTripIds = Array.isArray(userData?.deletedTripIds)
+      ? (userData.deletedTripIds as unknown[]).map(String)
+      : [];
+    if (deletedTripIds.includes(tripId)) {
+      throw new Error('You permanently deleted this trip from your dashboard.');
+    }
+
     const existingMember = await getDoc(doc(db, 'trips', tripId, 'members', user.uid));
     if (existingMember.exists()) {
       const existingStatus = existingMember.data()?.status;
-      if (existingStatus === 'removed') {
-        throw new Error('You were removed from this trip by a trip admin.');
+      if (existingStatus === 'left' || existingStatus === 'removed') {
+        await rejoinCloudTrip(tripId, user, profile);
       }
       return tripId;
     }
 
-    const displayName = getActorName(user);
+    const effectiveProfile =
+      profile ?? (userData ? parseUserProfileDoc(user.uid, userData) : null);
+    const displayName = getActorName(user, effectiveProfile);
+    const validPhone =
+      effectiveProfile?.phone && isValidPhone10(effectiveProfile.phone)
+        ? effectiveProfile.phone
+        : null;
+
     const batch = writeBatch(db);
     batch.update(doc(db, 'trips', tripId), {
       memberUids: arrayUnion(user.uid),
@@ -718,10 +872,10 @@ export async function joinCloudTripByCode(user: User, rawCode: string): Promise<
     batch.set(doc(db, 'trips', tripId, 'members', user.uid), {
       uid: user.uid,
       displayName,
-      email: user.email ? user.email.slice(0, 160) : null,
-      phone: null,
-      emergencyContact: null,
-      paymentHandle: null,
+      email: user.email ? user.email.toLowerCase().slice(0, 160) : null,
+      phone: validPhone,
+      emergencyContact: effectiveProfile?.emergencyContact ?? null,
+      paymentHandle: effectiveProfile?.paymentHandle ?? null,
       role: 'member',
       status: 'active',
       joinedAt: new Date().toISOString(),
@@ -733,15 +887,22 @@ export async function joinCloudTripByCode(user: User, rawCode: string): Promise<
       {
         uid: user.uid,
         displayName,
-        email: user.email ? user.email.slice(0, 160) : null,
         tripIds: arrayUnion(tripId),
         updatedAt: serverTimestamp(),
       },
       { merge: true },
     );
+    batch.set(
+      doc(db, 'users', user.uid, 'activities', makeId('act')),
+      buildUserActivityDoc(
+        'trip_joined',
+        `Joined trip "${tripName}" using invite code ${code}.`,
+        tripId,
+      ),
+    );
     await batch.commit();
 
-    // Write the join log after membership is committed so isTripMember(tripId) passes in Firestore rules
+    // Write the join log after membership is committed so isActiveTripMember passes in Firestore rules
     await setDoc(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
       buildLogDoc(
@@ -749,133 +910,44 @@ export async function joinCloudTripByCode(user: User, rawCode: string): Promise<
         'member_joined',
         `${displayName} joined the trip using invite code ${code}.`,
         user.uid,
+        effectiveProfile,
       ),
     );
     return tripId;
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith('You were removed')) throw err;
+    if (
+      err instanceof Error &&
+      (err.message.startsWith('You were removed') ||
+        err.message.startsWith('You permanently deleted'))
+    ) {
+      throw err;
+    }
     handleFirestoreError(err, OperationType.WRITE, `trips/${tripId}/members/${user.uid}`);
   }
 }
 
-export async function addCloudMember(
-  tripId: string,
-  actor: User,
-  displayName: string,
-  role: MemberRole,
-  joinedAt: string,
-  contact?: {
-    email?: string | null;
-    phone?: string | null;
-    emergencyContact?: string | null;
-    paymentHandle?: string | null;
-  },
-): Promise<void> {
-  const memberId = makeId('mem');
-  const cleanName = displayName.trim().slice(0, 80);
-  try {
-    const batch = writeBatch(db);
-    batch.set(doc(db, 'trips', tripId, 'members', memberId), {
-      uid: memberId,
-      displayName: cleanName,
-      email: contact?.email ? contact.email.trim().slice(0, 160) : null,
-      phone: contact?.phone ? contact.phone.trim().slice(0, 30) : null,
-      emergencyContact: contact?.emergencyContact
-        ? contact.emergencyContact.trim().slice(0, 120)
-        : null,
-      paymentHandle: contact?.paymentHandle ? contact.paymentHandle.trim().slice(0, 80) : null,
-      role,
-      status: 'active',
-      joinedAt,
-      leftAt: null,
-      createdAt: serverTimestamp(),
-    });
-    batch.set(
-      doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'member_added',
-        `${getActorName(actor)} added ${cleanName} (${role}) effective ${joinedAt.slice(0, 10)}.`,
-        memberId,
-      ),
-    );
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.CREATE, `trips/${tripId}/members/${memberId}`);
-  }
-}
-
-export async function updateCloudMember(
+export async function updateCloudMemberRole(
   tripId: string,
   actor: User,
   memberId: string,
   memberName: string,
-  patch: Partial<
-    Pick<
-      TripMember,
-      'displayName' | 'email' | 'phone' | 'emergencyContact' | 'paymentHandle' | 'role' | 'status' | 'leftAt' | 'joinedAt'
-    >
-  >,
+  patch: Partial<Pick<TripMember, 'role' | 'joinedAt'>>,
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'trips', tripId, 'members', memberId), patch);
     const changes: string[] = [];
     if (patch.role) changes.push(`role set to ${patch.role}`);
-    if (patch.status === 'left') changes.push('marked as left');
-    if (patch.status === 'active') changes.push('reactivated in trip');
-    if (patch.phone !== undefined || patch.emergencyContact !== undefined || patch.paymentHandle !== undefined) {
-      changes.push('updated contact details');
-    }
-    const summary = `${getActorName(actor)} updated ${memberName}: ${changes.join(', ') || 'profile updated'}.`;
+    if (patch.joinedAt) changes.push('join timestamp updated');
+    const summary = `${getActorName(actor, profile)} updated ${memberName}: ${changes.join(', ') || 'role updated'}.`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(actor, 'member_updated', summary, memberId),
+      buildLogDoc(actor, 'member_updated', summary, memberId, profile),
     );
-    await batch.commit();
-  } catch (err) {
-    handleFirestoreError(err, OperationType.UPDATE, `trips/${tripId}/members/${memberId}`);
-  }
-}
-
-export async function updateOwnMemberContact(
-  tripId: string,
-  actor: User,
-  memberId: string,
-  input: {
-    displayName: string;
-    phone: string;
-    emergencyContact: string;
-    paymentHandle: string;
-  },
-): Promise<void> {
-  const cleanName = input.displayName.trim().slice(0, 80) || getActorName(actor);
-  const email = actor.email ? actor.email.slice(0, 160) : null;
-  const phone = input.phone.trim() ? input.phone.trim().slice(0, 30) : null;
-  const emergencyContact = input.emergencyContact.trim()
-    ? input.emergencyContact.trim().slice(0, 120)
-    : null;
-  const paymentHandle = input.paymentHandle.trim()
-    ? input.paymentHandle.trim().slice(0, 80)
-    : null;
-
-  try {
-    const batch = writeBatch(db);
-    batch.update(doc(db, 'trips', tripId, 'members', memberId), {
-      displayName: cleanName,
-      email,
-      phone,
-      emergencyContact,
-      paymentHandle,
-    });
     batch.set(
-      doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'member_updated',
-        `${cleanName} updated their trip contact details.`,
-        memberId,
-      ),
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('member_role_updated', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -887,22 +959,35 @@ export async function leaveCloudTrip(
   tripId: string,
   actor: User,
   memberId: string,
+  isTripCreator = false,
+  profile?: UserProfile | null,
 ): Promise<void> {
   const leftAt = new Date().toISOString();
+  const actorName = getActorName(actor, profile);
   try {
     const batch = writeBatch(db);
+    batch.update(doc(db, 'trips', tripId), {
+      leftUids: arrayUnion(actor.uid),
+      updatedAt: serverTimestamp(),
+    });
     batch.update(doc(db, 'trips', tripId, 'members', memberId), {
       status: 'left',
       leftAt,
+      ...(isTripCreator ? {} : { role: 'member' }),
     });
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
       buildLogDoc(
         actor,
         'member_updated',
-        `${getActorName(actor)} left the trip early (future expenses excluded).`,
+        `${actorName} left the trip early (future expenses excluded).`,
         memberId,
+        profile,
       ),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('trip_left', `Left trip early (view-only until rejoined or deleted).`, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -914,36 +999,119 @@ export async function removeCloudMember(
   tripId: string,
   actor: User,
   member: TripMember,
-  hasFinancialHistory: boolean,
+  profile?: UserProfile | null,
 ): Promise<void> {
+  const actorName = getActorName(actor, profile);
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'trips', tripId), {
-      memberUids: arrayRemove(member.uid),
+      removedUids: arrayUnion(member.uid),
+      leftUids: arrayRemove(member.uid),
       updatedAt: serverTimestamp(),
     });
-    if (hasFinancialHistory) {
-      batch.update(doc(db, 'trips', tripId, 'members', member.id), {
-        status: 'removed',
-        leftAt: member.leftAt ?? new Date().toISOString(),
-      });
-    } else {
-      batch.delete(doc(db, 'trips', tripId, 'members', member.id));
-    }
+    batch.update(doc(db, 'trips', tripId, 'members', member.id), {
+      status: 'removed',
+      role: 'member',
+      leftAt: member.leftAt ?? new Date().toISOString(),
+    });
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
       buildLogDoc(
         actor,
         'member_removed',
-        hasFinancialHistory
-          ? `${getActorName(actor)} removed ${member.displayName} from the active trip (historical splits preserved).`
-          : `${getActorName(actor)} removed ${member.displayName} from the trip.`,
+        `${actorName} removed ${member.displayName} from the active trip.`,
         member.id,
+        profile,
+      ),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc(
+        'member_removed',
+        `Removed ${member.displayName} from the active trip.`,
+        tripId,
       ),
     );
     await batch.commit();
   } catch (err) {
-    handleFirestoreError(err, OperationType.DELETE, `trips/${tripId}/members/${member.id}`);
+    handleFirestoreError(err, OperationType.UPDATE, `trips/${tripId}/members/${member.id}`);
+  }
+}
+
+export async function rejoinCloudTrip(
+  tripId: string,
+  actor: User,
+  profile?: UserProfile | null,
+): Promise<void> {
+  const actorName = getActorName(actor, profile);
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'trips', tripId), {
+      leftUids: arrayRemove(actor.uid),
+      removedUids: arrayRemove(actor.uid),
+      updatedAt: serverTimestamp(),
+    });
+    batch.update(doc(db, 'trips', tripId, 'members', actor.uid), {
+      status: 'active',
+      leftAt: null,
+    });
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('trip_rejoined', `Rejoined the trip as an active member.`, tripId),
+    );
+    await batch.commit();
+
+    await setDoc(
+      doc(db, 'trips', tripId, 'logs', makeId('log')),
+      buildLogDoc(
+        actor,
+        'member_joined',
+        `${actorName} rejoined the trip.`,
+        actor.uid,
+        profile,
+      ),
+    );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `trips/${tripId}/members/${actor.uid}`);
+  }
+}
+
+export async function deleteCloudTripFromDashboard(
+  tripId: string,
+  actor: User,
+  profile?: UserProfile | null,
+): Promise<void> {
+  const displayName = getActorName(actor, profile);
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'trips', tripId), {
+      memberUids: arrayRemove(actor.uid),
+      leftUids: arrayRemove(actor.uid),
+      removedUids: arrayRemove(actor.uid),
+      updatedAt: serverTimestamp(),
+    });
+    batch.set(
+      doc(db, 'users', actor.uid),
+      {
+        uid: actor.uid,
+        displayName,
+        tripIds: arrayRemove(tripId),
+        deletedTripIds: arrayUnion(tripId),
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc(
+        'trip_deleted_from_dashboard',
+        `Permanently deleted trip from personal dashboard.`,
+        tripId,
+      ),
+    );
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `trips/${tripId}`);
   }
 }
 
@@ -958,6 +1126,7 @@ export async function updateCloudStop(
       'name' | 'arrivalAt' | 'departureAt' | 'durationLabel' | 'travelModeFromPrev' | 'notes'
     >
   >,
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const cleanPatch: Record<string, unknown> = {
@@ -976,9 +1145,14 @@ export async function updateCloudStop(
       patch.travelModeFromPrev !== undefined && Object.keys(patch).length === 1
         ? `changed travel mode to ${patch.travelModeFromPrev ?? 'origin'} for ${stopName}`
         : `updated stop "${patch.name?.trim() || stopName}"`;
+    const summary = `${getActorName(actor, profile)} ${detail}.`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(actor, 'route_updated', `${getActorName(actor)} ${detail}.`),
+      buildLogDoc(actor, 'route_updated', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('route_updated', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -991,6 +1165,7 @@ export async function syncCloudStops(
   actor: User,
   nextStops: RouteStop[],
   removedStopIds: string[] = [],
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const batch = writeBatch(db);
@@ -1013,13 +1188,14 @@ export async function syncCloudStops(
       });
     }
     const routeChain = nextStops.map((s) => s.name).join(' → ');
+    const summary = `${getActorName(actor, profile)} updated route (${nextStops.length} stops: ${routeChain}).`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'route_updated',
-        `${getActorName(actor)} updated route (${nextStops.length} stops: ${routeChain}).`,
-      ),
+      buildLogDoc(actor, 'route_updated', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('route_updated', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1033,6 +1209,7 @@ export async function updateCloudExpense(
   expenseId: string,
   expense: Omit<Expense, 'id' | 'createdByUid' | 'createdAt'>,
   formattedAmount: string,
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const batch = writeBatch(db);
@@ -1048,13 +1225,14 @@ export async function updateCloudExpense(
       adminOverrideMemberIds: expense.adminOverrideMemberIds,
       notes: expense.notes ? expense.notes.slice(0, 400) : null,
     });
+    const summary = `${getActorName(actor, profile)} updated "${expense.title.trim()}" (${formattedAmount}, split among ${expense.shares.length}).`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'expense_updated',
-        `${getActorName(actor)} updated "${expense.title.trim()}" (${formattedAmount}, split among ${expense.shares.length}).`,
-      ),
+      buildLogDoc(actor, 'expense_updated', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('expense_updated', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1067,6 +1245,7 @@ export async function createCloudExpense(
   actor: User,
   expense: Omit<Expense, 'id' | 'createdByUid' | 'createdAt'>,
   formattedAmount: string,
+  profile?: UserProfile | null,
 ): Promise<void> {
   const expenseId = makeId('exp');
   try {
@@ -1085,13 +1264,14 @@ export async function createCloudExpense(
       createdByUid: actor.uid,
       createdAt: serverTimestamp(),
     });
+    const summary = `${getActorName(actor, profile)} logged "${expense.title.trim()}" (${formattedAmount}, split among ${expense.shares.length}).`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'expense_added',
-        `${getActorName(actor)} logged "${expense.title.trim()}" (${formattedAmount}, split among ${expense.shares.length}).`,
-      ),
+      buildLogDoc(actor, 'expense_added', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('expense_added', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1104,17 +1284,19 @@ export async function deleteCloudExpense(
   actor: User,
   expenseId: string,
   expenseTitle: string,
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'trips', tripId, 'expenses', expenseId));
+    const summary = `${getActorName(actor, profile)} deleted expense "${expenseTitle}".`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'expense_deleted',
-        `${getActorName(actor)} deleted expense "${expenseTitle}".`,
-      ),
+      buildLogDoc(actor, 'expense_deleted', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('expense_deleted', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1133,6 +1315,7 @@ export async function recordCloudSettlement(
     notes?: string | null;
   },
   summaryLabel: string,
+  profile?: UserProfile | null,
 ): Promise<void> {
   const settlementId = makeId('settle');
   try {
@@ -1146,13 +1329,14 @@ export async function recordCloudSettlement(
       createdByUid: actor.uid,
       createdAt: serverTimestamp(),
     });
+    const summary = `${getActorName(actor, profile)} recorded en-route settlement: ${summaryLabel}.`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'settlement_recorded',
-        `${getActorName(actor)} recorded en-route settlement: ${summaryLabel}.`,
-      ),
+      buildLogDoc(actor, 'settlement_recorded', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('settlement_recorded', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1165,17 +1349,19 @@ export async function deleteCloudSettlement(
   actor: User,
   settlementId: string,
   summaryLabel: string,
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const batch = writeBatch(db);
     batch.delete(doc(db, 'trips', tripId, 'settlements', settlementId));
+    const summary = `${getActorName(actor, profile)} removed settlement entry (${summaryLabel}).`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'settlement_deleted',
-        `${getActorName(actor)} removed settlement entry (${summaryLabel}).`,
-      ),
+      buildLogDoc(actor, 'settlement_deleted', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('settlement_deleted', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1194,6 +1380,7 @@ export async function updateCloudTripSettings(
     endDate: string;
     baseCurrency: CurrencyCode;
   },
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const cleanName = patch.name.trim().slice(0, 120);
@@ -1207,13 +1394,14 @@ export async function updateCloudTripSettings(
       baseCurrency: patch.baseCurrency,
       updatedAt: serverTimestamp(),
     });
+    const summary = `${getActorName(actor, profile)} updated trip settings ("${cleanName}", ${patch.startDate} to ${patch.endDate}, ${patch.baseCurrency}).`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'trip_updated',
-        `${getActorName(actor)} updated trip settings ("${cleanName}", ${patch.startDate} to ${patch.endDate}, ${patch.baseCurrency}).`,
-      ),
+      buildLogDoc(actor, 'trip_updated', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('trip_updated', summary, tripId),
     );
     await batch.commit();
   } catch (err) {
@@ -1225,6 +1413,7 @@ export async function updateCloudTripStatus(
   tripId: string,
   actor: User,
   status: TripStatus,
+  profile?: UserProfile | null,
 ): Promise<void> {
   try {
     const batch = writeBatch(db);
@@ -1233,13 +1422,14 @@ export async function updateCloudTripStatus(
       closedAt: status === 'closed' ? serverTimestamp() : null,
       updatedAt: serverTimestamp(),
     });
+    const summary = `${getActorName(actor, profile)} ${status === 'closed' ? 'closed and locked the trip for settlement' : 'reopened the trip ledger'}.`;
     batch.set(
       doc(db, 'trips', tripId, 'logs', makeId('log')),
-      buildLogDoc(
-        actor,
-        'trip_status_changed',
-        `${getActorName(actor)} ${status === 'closed' ? 'closed and locked the trip for settlement' : 'reopened the trip ledger'}.`,
-      ),
+      buildLogDoc(actor, 'trip_status_changed', summary, null, profile),
+    );
+    batch.set(
+      doc(db, 'users', actor.uid, 'activities', makeId('act')),
+      buildUserActivityDoc('trip_status_changed', summary, tripId),
     );
     await batch.commit();
   } catch (err) {

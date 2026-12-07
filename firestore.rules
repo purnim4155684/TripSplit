@@ -7,8 +7,9 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Supports Google OAuth, Email/Password, and Phone Auth users without email-claim spoofing
     function isSignedIn() {
-      return request.auth != null && request.auth.token.email_verified == true;
+      return request.auth != null;
     }
 
     function isValidId(id) {
@@ -31,44 +32,122 @@ service cloud.firestore {
       return /databases/$(database)/documents/trips/$(tripId)/members/$(uid);
     }
 
-    function isTripMember(tripId) {
-      return isSignedIn() && (
-        get(tripPath(tripId)).data.createdBy == request.auth.uid ||
-        (exists(memberPath(tripId, request.auth.uid)) &&
-          get(memberPath(tripId, request.auth.uid)).data.status != 'removed' &&
-          request.auth.uid in get(tripPath(tripId)).data.memberUids)
-      );
+    // View access: any signed-in user whose UID is still listed in trip.memberUids
+    // (includes active, left, and removed members until they delete the trip from their own dashboard).
+    function isTripViewer(tripId) {
+      return isSignedIn() && exists(tripPath(tripId)) &&
+        request.auth.uid in get(tripPath(tripId)).data.memberUids;
     }
 
-    function isTripAdmin(tripId) {
-      return isSignedIn() && (
+    // Write access: strictly active members only (left and removed members are read-only).
+    function isActiveTripMember(tripId) {
+      return isTripViewer(tripId) &&
+        exists(memberPath(tripId, request.auth.uid)) &&
+        get(memberPath(tripId, request.auth.uid)).data.status == 'active';
+    }
+
+    // Admin access: must be currently active in the trip AND either creator or promoted admin.
+    function isActiveTripAdmin(tripId) {
+      return isActiveTripMember(tripId) && (
         get(tripPath(tripId)).data.createdBy == request.auth.uid ||
-        (exists(memberPath(tripId, request.auth.uid)) &&
-          get(memberPath(tripId, request.auth.uid)).data.role == 'admin' &&
-          get(memberPath(tripId, request.auth.uid)).data.status != 'removed' &&
-          request.auth.uid in get(tripPath(tripId)).data.memberUids)
+        get(memberPath(tripId, request.auth.uid)).data.role == 'admin'
       );
     }
 
     function isTripActive(tripId) {
-      return get(tripPath(tripId)).data.status == 'active';
+      return exists(tripPath(tripId)) && get(tripPath(tripId)).data.status == 'active';
+    }
+
+    function isValidSelfRemovedLeftUids() {
+      return (!('leftUids' in existing()) && (!('leftUids' in incoming()) || incoming().leftUids.size() == 0)) ||
+        ('leftUids' in existing() && 'leftUids' in incoming() && (
+          (!(request.auth.uid in existing().leftUids) && incoming().leftUids == existing().leftUids) ||
+          (request.auth.uid in existing().leftUids
+            && !(request.auth.uid in incoming().leftUids)
+            && existing().leftUids.hasAll(incoming().leftUids)
+            && incoming().leftUids.size() == existing().leftUids.size() - 1)
+        ));
+    }
+
+    function isValidSelfRemovedRemovedUids() {
+      return (!('removedUids' in existing()) && (!('removedUids' in incoming()) || incoming().removedUids.size() == 0)) ||
+        ('removedUids' in existing() && 'removedUids' in incoming() && (
+          (!(request.auth.uid in existing().removedUids) && incoming().removedUids == existing().removedUids) ||
+          (request.auth.uid in existing().removedUids
+            && !(request.auth.uid in incoming().removedUids)
+            && existing().removedUids.hasAll(incoming().removedUids)
+            && incoming().removedUids.size() == existing().removedUids.size() - 1)
+        ));
     }
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['uid', 'displayName', 'tripIds', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'displayName', 'email', 'tripIds', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid',
+          'displayName',
+          'email',
+          'phone',
+          'phoneVerified',
+          'emergencyContact',
+          'paymentHandle',
+          'hasPassword',
+          'authProviders',
+          'onboardingCompleted',
+          'tripIds',
+          'deletedTripIds',
+          'createdAt',
+          'updatedAt'
+        ])
         && isValidId(data.uid)
         && data.uid == request.auth.uid
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
         && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160))
+        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() == 10 && data.phone.matches('^[0-9]{10}$')))
+        && (!('phoneVerified' in data) || data.phoneVerified is bool)
+        && (!('emergencyContact' in data) || data.emergencyContact == null || (data.emergencyContact is string && data.emergencyContact.size() <= 120))
+        && (!('paymentHandle' in data) || data.paymentHandle == null || (data.paymentHandle is string && data.paymentHandle.size() <= 80))
+        && (!('hasPassword' in data) || data.hasPassword is bool)
+        && (!('authProviders' in data) || (data.authProviders is list && data.authProviders.size() <= 5 && (data.authProviders.size() == 0 || data.authProviders[0] is string)))
+        && (!('onboardingCompleted' in data) || data.onboardingCompleted is bool)
         && data.tripIds is list && data.tripIds.size() <= 50
         && (data.tripIds.size() == 0 || data.tripIds[0] is string)
+        && (!('deletedTripIds' in data) || (data.deletedTripIds is list && data.deletedTripIds.size() <= 100 && (data.deletedTripIds.size() == 0 || data.deletedTripIds[0] is string)))
+        && (!('createdAt' in data) || data.createdAt is timestamp)
         && data.updatedAt == request.time;
+    }
+
+    function isValidUserActivity(data) {
+      return data.keys().hasAll(['action', 'summary', 'createdAt'])
+        && data.keys().hasOnly(['action', 'summary', 'tripId', 'createdAt'])
+        && data.action in [
+          'account_registered',
+          'account_onboarding_completed',
+          'profile_updated',
+          'phone_verified',
+          'trip_created',
+          'trip_joined',
+          'trip_updated',
+          'trip_status_changed',
+          'trip_left',
+          'trip_rejoined',
+          'trip_deleted_from_dashboard',
+          'member_role_updated',
+          'member_removed',
+          'route_updated',
+          'expense_added',
+          'expense_updated',
+          'expense_deleted',
+          'settlement_recorded',
+          'settlement_deleted'
+        ]
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300
+        && (!('tripId' in data) || data.tripId == null || isValidId(data.tripId))
+        && data.createdAt == request.time;
     }
 
     function isValidTrip(data) {
       return data.keys().hasAll(['name', 'origin', 'destination', 'startDate', 'endDate', 'baseCurrency', 'status', 'joinCode', 'createdBy', 'memberUids', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['name', 'origin', 'destination', 'startDate', 'endDate', 'baseCurrency', 'status', 'joinCode', 'createdBy', 'memberUids', 'createdAt', 'updatedAt', 'closedAt'])
+        && data.keys().hasOnly(['name', 'origin', 'destination', 'startDate', 'endDate', 'baseCurrency', 'status', 'joinCode', 'createdBy', 'memberUids', 'leftUids', 'removedUids', 'createdAt', 'updatedAt', 'closedAt'])
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
         && data.origin is string && data.origin.size() >= 1 && data.origin.size() <= 120
         && data.destination is string && data.destination.size() >= 1 && data.destination.size() <= 120
@@ -78,8 +157,10 @@ service cloud.firestore {
         && data.status in ['active', 'closed']
         && data.joinCode is string && data.joinCode.size() >= 4 && data.joinCode.size() <= 16 && data.joinCode.matches('^[A-Z0-9]+$')
         && isValidId(data.createdBy)
-        && data.memberUids is list && data.memberUids.size() >= 1 && data.memberUids.size() <= 30
-        && data.memberUids[0] is string
+        && data.memberUids is list && data.memberUids.size() <= 30
+        && (data.memberUids.size() == 0 || data.memberUids[0] is string)
+        && (!('leftUids' in data) || (data.leftUids is list && data.leftUids.size() <= 30 && (data.leftUids.size() == 0 || data.leftUids[0] is string)))
+        && (!('removedUids' in data) || (data.removedUids is list && data.removedUids.size() <= 30 && (data.removedUids.size() == 0 || data.removedUids[0] is string)))
         && data.createdAt is timestamp
         && data.updatedAt == request.time
         && (!('closedAt' in data) || data.closedAt == null || data.closedAt is timestamp);
@@ -91,7 +172,7 @@ service cloud.firestore {
         && isValidId(data.uid)
         && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80
         && (!('email' in data) || data.email == null || (data.email is string && data.email.size() <= 160))
-        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() <= 30))
+        && (!('phone' in data) || data.phone == null || (data.phone is string && data.phone.size() == 10 && data.phone.matches('^[0-9]{10}$')))
         && (!('emergencyContact' in data) || data.emergencyContact == null || (data.emergencyContact is string && data.emergencyContact.size() <= 120))
         && (!('paymentHandle' in data) || data.paymentHandle == null || (data.paymentHandle is string && data.paymentHandle.size() <= 80))
         && data.role in ['admin', 'member']
@@ -171,22 +252,46 @@ service cloud.firestore {
         && data.createdAt == request.time;
     }
 
+    // Owner-only user profile (not even a trip admin can read or modify another user's profile)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && request.auth.uid == userId;
       allow list: if false;
-      allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId && isValidUserProfile(incoming());
+      allow create: if isSignedIn() && isValidId(userId) && request.auth.uid == userId
+        && isValidUserProfile(incoming())
+        && (!('createdAt' in incoming()) || incoming().createdAt == request.time);
       allow update: if isSignedIn() && isValidId(userId) && request.auth.uid == userId
         && isValidUserProfile(incoming())
         && incoming().uid == existing().uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'tripIds', 'updatedAt']);
+        && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+        && (!('email' in existing()) || existing().email == null || incoming().email == existing().email)
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName',
+          'email',
+          'phone',
+          'phoneVerified',
+          'emergencyContact',
+          'paymentHandle',
+          'hasPassword',
+          'authProviders',
+          'onboardingCompleted',
+          'tripIds',
+          'deletedTripIds',
+          'updatedAt'
+        ]);
       allow delete: if false;
+
+      match /activities/{activityId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(activityId) && request.auth.uid == userId;
+        allow list: if isSignedIn() && request.auth.uid == userId;
+        allow create: if isSignedIn() && isValidId(userId) && isValidId(activityId)
+          && request.auth.uid == userId
+          && isValidUserActivity(incoming());
+        allow update, delete: if false;
+      }
     }
 
     match /trips/{tripId} {
-      allow get: if isSignedIn() && isValidId(tripId) && (
-        request.auth.uid in existing().memberUids ||
-        existing().createdBy == request.auth.uid
-      );
+      allow get: if isSignedIn() && isValidId(tripId) && request.auth.uid in existing().memberUids;
       allow list: if isSignedIn() && request.auth.uid in resource.data.memberUids;
       allow create: if isSignedIn() && isValidId(tripId)
         && isValidTrip(incoming())
@@ -194,107 +299,166 @@ service cloud.firestore {
         && incoming().status == 'active'
         && incoming().createdAt == request.time
         && incoming().memberUids.size() == 1
-        && incoming().memberUids[0] == request.auth.uid;
+        && incoming().memberUids[0] == request.auth.uid
+        && (!('leftUids' in incoming()) || incoming().leftUids.size() == 0)
+        && (!('removedUids' in incoming()) || incoming().removedUids.size() == 0);
       allow update: if isSignedIn() && isValidId(tripId) && isValidTrip(incoming())
         && incoming().createdBy == existing().createdBy
         && incoming().createdAt == existing().createdAt
         && incoming().joinCode == existing().joinCode
         && (
-          (isTripAdmin(tripId) && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'origin', 'destination', 'startDate', 'endDate', 'baseCurrency', 'status', 'closedAt', 'memberUids', 'updatedAt'])) ||
+          // Action 1: Active admin updates trip settings, status, or marks a member removed
+          (isActiveTripAdmin(tripId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'origin', 'destination', 'startDate', 'endDate', 'baseCurrency', 'status', 'closedAt', 'leftUids', 'removedUids', 'updatedAt'])) ||
+          // Action 2: New user joins via join code
           (existing().status == 'active'
             && !(request.auth.uid in existing().memberUids)
             && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])
             && incoming().memberUids.hasAll(existing().memberUids)
             && incoming().memberUids.size() == existing().memberUids.size() + 1
             && request.auth.uid in incoming().memberUids
-            && existsAfter(memberPath(tripId, request.auth.uid)))
+            && existsAfter(memberPath(tripId, request.auth.uid))) ||
+          // Action 3: Active member leaves trip themselves (stays in memberUids so dashboard shows Rejoin / Delete)
+          (existing().status == 'active'
+            && request.auth.uid in existing().memberUids
+            && incoming().diff(existing()).affectedKeys().hasOnly(['leftUids', 'updatedAt'])
+            && request.auth.uid in incoming().leftUids
+            && ((!('leftUids' in existing()) && incoming().leftUids.size() == 1) ||
+                ('leftUids' in existing() && incoming().leftUids.hasAll(existing().leftUids) && incoming().leftUids.size() <= existing().leftUids.size() + 1))
+            && getAfter(memberPath(tripId, request.auth.uid)).data.status == 'left') ||
+          // Action 4: Left or removed member rejoins trip themselves
+          (existing().status == 'active'
+            && request.auth.uid in existing().memberUids
+            && exists(memberPath(tripId, request.auth.uid))
+            && get(memberPath(tripId, request.auth.uid)).data.status in ['left', 'removed']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['leftUids', 'removedUids', 'updatedAt'])
+            && isValidSelfRemovedLeftUids()
+            && isValidSelfRemovedRemovedUids()
+            && getAfter(memberPath(tripId, request.auth.uid)).data.status == 'active') ||
+          // Action 5: Left or removed member deletes the trip from their own dashboard forever
+          (request.auth.uid in existing().memberUids
+            && exists(memberPath(tripId, request.auth.uid))
+            && get(memberPath(tripId, request.auth.uid)).data.status in ['left', 'removed']
+            && incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'leftUids', 'removedUids', 'updatedAt'])
+            && !(request.auth.uid in incoming().memberUids)
+            && existing().memberUids.hasAll(incoming().memberUids)
+            && incoming().memberUids.size() == existing().memberUids.size() - 1
+            && isValidSelfRemovedLeftUids()
+            && isValidSelfRemovedRemovedUids())
         );
-      allow delete: if isTripAdmin(tripId) && isValidId(tripId);
+      allow delete: if isActiveTripAdmin(tripId) && isValidId(tripId);
 
       match /members/{memberId} {
         allow get: if isSignedIn() && isValidId(tripId) && isValidId(memberId) && (
-          isTripMember(tripId) ||
-          memberId == request.auth.uid
+          memberId == request.auth.uid ||
+          isTripViewer(tripId)
         );
-        allow list: if isTripMember(tripId);
+        allow list: if isTripViewer(tripId);
+        // Admins CANNOT add new members manually; members only join atomically via code or trip creation
         allow create: if isSignedIn() && isValidId(tripId) && isValidId(memberId) && isValidMember(incoming())
           && incoming().createdAt == request.time
+          && memberId == request.auth.uid
+          && incoming().uid == request.auth.uid
+          && request.auth.uid in getAfter(tripPath(tripId)).data.memberUids
           && (
-            (getAfter(tripPath(tripId)).data.createdBy == request.auth.uid && memberId == request.auth.uid && incoming().uid == request.auth.uid) ||
-            (isTripAdmin(tripId) && isTripActive(tripId)) ||
-            (memberId == request.auth.uid && incoming().uid == request.auth.uid && incoming().role == 'member' && incoming().status == 'active' && isTripActive(tripId))
+            (getAfter(tripPath(tripId)).data.createdBy == request.auth.uid && incoming().role == 'admin' && incoming().status == 'active') ||
+            (incoming().role == 'member' && incoming().status == 'active' && isTripActive(tripId))
           );
         allow update: if isSignedIn() && isValidId(tripId) && isValidId(memberId) && isValidMember(incoming())
           && incoming().uid == existing().uid
           && incoming().createdAt == existing().createdAt
           && (
-            (isTripAdmin(tripId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phone', 'emergencyContact', 'paymentHandle', 'role', 'status', 'leftAt', 'joinedAt'])) ||
+            // Owner Self Tier: ONLY the original user can edit their own personal details (synced from My Account)
             (existing().uid == request.auth.uid
-              && existing().status != 'removed'
-              && isTripActive(tripId)
-              && incoming().role == existing().role
               && incoming().joinedAt == existing().joinedAt
-              && (
-                (incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phone', 'emergencyContact', 'paymentHandle'])
-                  && incoming().status == existing().status
-                  && (!('email' in incoming()) || incoming().email == null || incoming().email == existing().email || incoming().email == request.auth.token.email)) ||
-                (existing().status == 'active'
-                  && incoming().status == 'left'
-                  && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'leftAt']))
-              ))
+              && incoming().status == existing().status
+              && incoming().role == existing().role
+              && (!('leftAt' in existing()) ? (!('leftAt' in incoming()) || incoming().leftAt == null) : incoming().leftAt == existing().leftAt)
+              && (!('email' in existing()) || existing().email == null || incoming().email == existing().email)
+              && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'phone', 'emergencyContact', 'paymentHandle'])) ||
+            // Active-trip state transitions
+            (isTripActive(tripId) && (
+              // Admin Tier: strictly limited to role toggle or removal of active non-creator members (CANNOT edit personal details)
+              (isActiveTripAdmin(tripId)
+                && existing().status == 'active'
+                && (
+                  (incoming().status == 'active'
+                    && existing().uid != get(tripPath(tripId)).data.createdBy
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'joinedAt'])) ||
+                  (existing().uid != get(tripPath(tripId)).data.createdBy
+                    && existing().uid != request.auth.uid
+                    && incoming().status == 'removed'
+                    && incoming().role == 'member'
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'role', 'leftAt']))
+                )) ||
+              // Self Tier: leave or rejoin trip
+              (existing().uid == request.auth.uid
+                && incoming().joinedAt == existing().joinedAt
+                && (
+                  (existing().status == 'active'
+                    && incoming().status == 'left'
+                    && incoming().role in ['member', existing().role]
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'leftAt', 'role'])) ||
+                  (existing().status in ['left', 'removed']
+                    && incoming().status == 'active'
+                    && incoming().leftAt == null
+                    && incoming().role == existing().role
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'leftAt']))
+                ))
+            ))
           );
-        allow delete: if isTripAdmin(tripId) && isValidId(tripId) && isValidId(memberId) && existing().uid != get(tripPath(tripId)).data.createdBy;
+        allow delete: if false;
       }
 
       match /stops/{stopId} {
-        allow get, list: if isTripMember(tripId);
-        allow create: if isTripMember(tripId) && isValidId(tripId) && isValidId(stopId)
+        allow get, list: if isTripViewer(tripId);
+        allow create: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(stopId)
           && isTripActive(tripId)
           && isValidStop(incoming());
-        allow update: if isTripMember(tripId) && isValidId(tripId) && isValidId(stopId)
+        allow update: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(stopId)
           && isTripActive(tripId)
           && isValidStop(incoming())
           && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'order', 'arrivalAt', 'departureAt', 'durationLabel', 'travelModeFromPrev', 'notes', 'lat', 'lng', 'updatedAt']);
-        allow delete: if isTripMember(tripId) && isValidId(tripId) && isValidId(stopId) && isTripActive(tripId);
+        allow delete: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(stopId) && isTripActive(tripId);
       }
 
       match /expenses/{expenseId} {
-        allow get, list: if isTripMember(tripId);
-        allow create: if isTripMember(tripId) && isValidId(tripId) && isValidId(expenseId)
+        allow get, list: if isTripViewer(tripId);
+        allow create: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(expenseId)
           && isTripActive(tripId)
           && isValidExpense(incoming())
           && incoming().createdByUid == request.auth.uid
           && incoming().createdAt == request.time;
-        allow update: if isTripMember(tripId) && isValidId(tripId) && isValidId(expenseId)
+        allow update: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(expenseId)
           && isTripActive(tripId)
           && isValidExpense(incoming())
           && incoming().createdByUid == existing().createdByUid
           && incoming().createdAt == existing().createdAt
-          && (existing().createdByUid == request.auth.uid || isTripAdmin(tripId))
+          && (existing().createdByUid == request.auth.uid || isActiveTripAdmin(tripId))
           && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amountMinor', 'category', 'occurredAt', 'paidByMemberId', 'splitType', 'shares', 'isFixedAdvance', 'adminOverrideMemberIds', 'notes']);
-        allow delete: if isTripMember(tripId) && isValidId(tripId) && isValidId(expenseId)
+        allow delete: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(expenseId)
           && isTripActive(tripId)
-          && (existing().createdByUid == request.auth.uid || isTripAdmin(tripId));
+          && (existing().createdByUid == request.auth.uid || isActiveTripAdmin(tripId));
       }
 
       match /settlements/{settlementId} {
-        allow get, list: if isTripMember(tripId);
-        allow create: if isTripMember(tripId) && isValidId(tripId) && isValidId(settlementId)
+        allow get, list: if isTripViewer(tripId);
+        allow create: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(settlementId)
           && isTripActive(tripId)
           && isValidSettlement(incoming())
           && incoming().createdByUid == request.auth.uid
           && incoming().createdAt == request.time;
         allow update: if false;
-        allow delete: if isTripMember(tripId) && isValidId(tripId) && isValidId(settlementId)
+        allow delete: if isActiveTripMember(tripId) && isValidId(tripId) && isValidId(settlementId)
           && isTripActive(tripId)
-          && (existing().createdByUid == request.auth.uid || isTripAdmin(tripId));
+          && (existing().createdByUid == request.auth.uid || isActiveTripAdmin(tripId));
       }
 
       match /logs/{logId} {
-        allow get, list: if isTripMember(tripId);
+        allow get, list: if isTripViewer(tripId);
         allow create: if isSignedIn() && isValidId(tripId) && isValidId(logId)
           && isValidTripLog(incoming())
-          && isTripMember(tripId);
+          && isActiveTripMember(tripId);
         allow update, delete: if false;
       }
     }
