@@ -11,16 +11,30 @@ import {
   query,
   serverTimestamp,
   setDoc,
-  Timestamp,
   where,
   writeBatch,
-  type DocumentData,
-  type QueryDocumentSnapshot,
   type Unsubscribe,
 } from 'firebase/firestore';
 import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import { isValidPhone10 } from '../utils/account';
+import {
+  makeId,
+  makeJoinCode,
+  parseExpenseDoc,
+  parseMemberDoc,
+  parseSettlementDoc,
+  parseStopDoc,
+  parseTripDoc,
+  parseTripLogDoc,
+  parseUserActivityDoc,
+  parseUserProfileDoc,
+  sortExpensesNewestFirst,
+  sortMembersByJoinedAt,
+  sortSettlementsNewestFirst,
+  sortStopsByOrder,
+  sortTripsNewestFirst,
+} from './firestoreMappers';
 import type {
   CurrencyCode,
   Expense,
@@ -37,31 +51,6 @@ import type {
   UserActivityAction,
   UserProfile,
 } from '../types/trip';
-
-function makeId(prefix: string): string {
-  const raw =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().replace(/-/g, '').slice(0, 14)
-      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
-  return `${prefix}_${raw}`;
-}
-
-function makeJoinCode(): string {
-  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = 'TRP';
-  for (let i = 0; i < 5; i += 1) {
-    out += chars[Math.floor(Math.random() * chars.length)];
-  }
-  return out;
-}
-
-function toIsoString(val: unknown): string {
-  if (val instanceof Timestamp) {
-    return val.toDate().toISOString();
-  }
-  if (typeof val === 'string') return val;
-  return new Date().toISOString();
-}
 
 function getActorName(user: User, profile?: UserProfile | null): string {
   return (
@@ -99,30 +88,6 @@ function buildUserActivityDoc(
     summary: summary.slice(0, 300),
     tripId: tripId ?? null,
     createdAt: serverTimestamp(),
-  };
-}
-
-function parseUserProfileDoc(uid: string, data: Record<string, unknown>): UserProfile {
-  return {
-    uid: String(data.uid ?? uid),
-    displayName: String(data.displayName ?? 'Traveler'),
-    email: typeof data.email === 'string' ? data.email : null,
-    phone: typeof data.phone === 'string' && isValidPhone10(data.phone) ? data.phone : null,
-    phoneVerified: Boolean(data.phoneVerified),
-    emergencyContact:
-      typeof data.emergencyContact === 'string' ? data.emergencyContact : null,
-    paymentHandle: typeof data.paymentHandle === 'string' ? data.paymentHandle : null,
-    hasPassword: Boolean(data.hasPassword),
-    authProviders: Array.isArray(data.authProviders)
-      ? data.authProviders.map(String)
-      : [],
-    onboardingCompleted: Boolean(data.onboardingCompleted),
-    tripIds: Array.isArray(data.tripIds) ? data.tripIds.map(String) : [],
-    deletedTripIds: Array.isArray(data.deletedTripIds)
-      ? data.deletedTripIds.map(String)
-      : [],
-    createdAt: data.createdAt ? toIsoString(data.createdAt) : undefined,
-    updatedAt: toIsoString(data.updatedAt),
   };
 }
 
@@ -440,16 +405,9 @@ export function subscribeUserActivities(
   return onSnapshot(
     q,
     (snap) => {
-      const items: UserActivity[] = snap.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: d.id,
-          action: (data.action ?? 'profile_updated') as UserActivityAction,
-          summary: String(data.summary ?? ''),
-          tripId: typeof data.tripId === 'string' ? data.tripId : null,
-          createdAt: toIsoString(data.createdAt),
-        };
-      });
+      const items: UserActivity[] = snap.docs.map((d) =>
+        parseUserActivityDoc(d.id, d.data() as Record<string, unknown>),
+      );
       onActivities(items);
     },
     (error) => {
@@ -490,28 +448,11 @@ export function subscribeUserTrips(
         }
       }
 
-      const list: Trip[] = snapshot.docs
-        .filter((d) => !d.metadata.hasPendingWrites || confirmedTripIds.has(d.id))
-        .map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            name: String(data.name ?? ''),
-            origin: String(data.origin ?? ''),
-            destination: String(data.destination ?? ''),
-            startDate: String(data.startDate ?? ''),
-            endDate: String(data.endDate ?? ''),
-            baseCurrency: (data.baseCurrency ?? 'INR') as CurrencyCode,
-            status: (data.status ?? 'active') as TripStatus,
-            joinCode: String(data.joinCode ?? ''),
-            createdBy: String(data.createdBy ?? ''),
-            createdAt: toIsoString(data.createdAt),
-            closedAt: data.closedAt ? toIsoString(data.closedAt) : null,
-            leftUids: Array.isArray(data.leftUids) ? data.leftUids.map(String) : [],
-            removedUids: Array.isArray(data.removedUids) ? data.removedUids.map(String) : [],
-          };
-        });
-      list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      const list: Trip[] = sortTripsNewestFirst(
+        snapshot.docs
+          .filter((d) => !d.metadata.hasPendingWrites || confirmedTripIds.has(d.id))
+          .map((d) => parseTripDoc(d.id, d.data() as Record<string, unknown>)),
+      );
       onTrips(list);
     },
     (error) => {
@@ -522,75 +463,6 @@ export function subscribeUserTrips(
       }
     },
   );
-}
-
-function mapMemberDoc(d: QueryDocumentSnapshot<DocumentData>): TripMember {
-  const data = d.data();
-  return {
-    id: d.id,
-    uid: String(data.uid ?? d.id),
-    displayName: String(data.displayName ?? 'Member'),
-    email: typeof data.email === 'string' ? data.email : null,
-    phone: typeof data.phone === 'string' ? data.phone : null,
-    emergencyContact: typeof data.emergencyContact === 'string' ? data.emergencyContact : null,
-    paymentHandle: typeof data.paymentHandle === 'string' ? data.paymentHandle : null,
-    role: (data.role ?? 'member') as MemberRole,
-    status: (data.status ?? 'active') as MemberStatus,
-    joinedAt: String(data.joinedAt ?? new Date().toISOString()),
-    leftAt: data.leftAt ? String(data.leftAt) : null,
-  };
-}
-
-function mapStopDoc(d: QueryDocumentSnapshot<DocumentData>): RouteStop {
-  const data = d.data();
-  return {
-    id: d.id,
-    name: String(data.name ?? ''),
-    type: (data.type ?? 'stop') as RouteStop['type'],
-    order: Number(data.order ?? 0),
-    arrivalAt: String(data.arrivalAt ?? ''),
-    departureAt: String(data.departureAt ?? ''),
-    durationLabel: String(data.durationLabel ?? ''),
-    travelModeFromPrev: (data.travelModeFromPrev ?? null) as RouteStop['travelModeFromPrev'],
-    notes: String(data.notes ?? ''),
-    lat: typeof data.lat === 'number' ? data.lat : null,
-    lng: typeof data.lng === 'number' ? data.lng : null,
-  };
-}
-
-function mapExpenseDoc(d: QueryDocumentSnapshot<DocumentData>): Expense {
-  const data = d.data();
-  return {
-    id: d.id,
-    title: String(data.title ?? ''),
-    amountMinor: Number(data.amountMinor ?? 0),
-    category: (data.category ?? 'other') as Expense['category'],
-    occurredAt: String(data.occurredAt ?? ''),
-    paidByMemberId: String(data.paidByMemberId ?? ''),
-    splitType: (data.splitType ?? 'equal') as Expense['splitType'],
-    shares: Array.isArray(data.shares) ? data.shares : [],
-    isFixedAdvance: Boolean(data.isFixedAdvance),
-    adminOverrideMemberIds: Array.isArray(data.adminOverrideMemberIds)
-      ? data.adminOverrideMemberIds
-      : [],
-    createdByUid: String(data.createdByUid ?? ''),
-    createdAt: toIsoString(data.createdAt),
-    notes: typeof data.notes === 'string' ? data.notes : undefined,
-  };
-}
-
-function mapSettlementDoc(d: QueryDocumentSnapshot<DocumentData>): SettlementRecord {
-  const data = d.data();
-  return {
-    id: d.id,
-    fromMemberId: String(data.fromMemberId ?? ''),
-    toMemberId: String(data.toMemberId ?? ''),
-    amountMinor: Number(data.amountMinor ?? 0),
-    occurredAt: String(data.occurredAt ?? ''),
-    notes: typeof data.notes === 'string' ? data.notes : null,
-    createdByUid: String(data.createdByUid ?? ''),
-    createdAt: toIsoString(data.createdAt),
-  };
 }
 
 export async function fetchTripCollectionNow(
@@ -608,9 +480,11 @@ export async function fetchTripCollectionNow(
   if ((scope === 'members' || scope === 'all' || scope === 'trip') && callbacks.onMembers) {
     tasks.push(
       getDocs(query(collection(db, 'trips', tripId, 'members'), limit(40))).then((snap) => {
-        const members = snap.docs.map(mapMemberDoc);
-        members.sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
-        callbacks.onMembers?.(members);
+        callbacks.onMembers?.(
+          sortMembersByJoinedAt(
+            snap.docs.map((d) => parseMemberDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       }),
     );
   }
@@ -618,9 +492,11 @@ export async function fetchTripCollectionNow(
   if ((scope === 'stops' || scope === 'all' || scope === 'trip') && callbacks.onStops) {
     tasks.push(
       getDocs(query(collection(db, 'trips', tripId, 'stops'), limit(100))).then((snap) => {
-        const stops = snap.docs.map(mapStopDoc);
-        stops.sort((a, b) => a.order - b.order);
-        callbacks.onStops?.(stops);
+        callbacks.onStops?.(
+          sortStopsByOrder(
+            snap.docs.map((d) => parseStopDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       }),
     );
   }
@@ -628,9 +504,11 @@ export async function fetchTripCollectionNow(
   if ((scope === 'expenses' || scope === 'all' || scope === 'trip') && callbacks.onExpenses) {
     tasks.push(
       getDocs(query(collection(db, 'trips', tripId, 'expenses'), limit(200))).then((snap) => {
-        const expenses = snap.docs.map(mapExpenseDoc);
-        expenses.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
-        callbacks.onExpenses?.(expenses);
+        callbacks.onExpenses?.(
+          sortExpensesNewestFirst(
+            snap.docs.map((d) => parseExpenseDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       }),
     );
   }
@@ -638,9 +516,11 @@ export async function fetchTripCollectionNow(
   if ((scope === 'settlements' || scope === 'all' || scope === 'trip') && callbacks.onSettlements) {
     tasks.push(
       getDocs(query(collection(db, 'trips', tripId, 'settlements'), limit(150))).then((snap) => {
-        const settlements = snap.docs.map(mapSettlementDoc);
-        settlements.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
-        callbacks.onSettlements?.(settlements);
+        callbacks.onSettlements?.(
+          sortSettlementsNewestFirst(
+            snap.docs.map((d) => parseSettlementDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       }),
     );
   }
@@ -715,9 +595,11 @@ export function subscribeTripDetails(
     onSnapshot(
       membersQ,
       (snap) => {
-        const members = snap.docs.map(mapMemberDoc);
-        members.sort((a, b) => a.joinedAt.localeCompare(b.joinedAt));
-        callbacks.onMembers(members);
+        callbacks.onMembers(
+          sortMembersByJoinedAt(
+            snap.docs.map((d) => parseMemberDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       },
       onErr,
     ),
@@ -727,9 +609,11 @@ export function subscribeTripDetails(
     onSnapshot(
       stopsQ,
       (snap) => {
-        const stops = snap.docs.map(mapStopDoc);
-        stops.sort((a, b) => a.order - b.order);
-        callbacks.onStops(stops);
+        callbacks.onStops(
+          sortStopsByOrder(
+            snap.docs.map((d) => parseStopDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       },
       onErr,
     ),
@@ -739,9 +623,11 @@ export function subscribeTripDetails(
     onSnapshot(
       expensesQ,
       (snap) => {
-        const expenses = snap.docs.map(mapExpenseDoc);
-        expenses.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
-        callbacks.onExpenses(expenses);
+        callbacks.onExpenses(
+          sortExpensesNewestFirst(
+            snap.docs.map((d) => parseExpenseDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       },
       onErr,
     ),
@@ -751,9 +637,11 @@ export function subscribeTripDetails(
     onSnapshot(
       settlementsQ,
       (snap) => {
-        const settlements = snap.docs.map(mapSettlementDoc);
-        settlements.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
-        callbacks.onSettlements(settlements);
+        callbacks.onSettlements(
+          sortSettlementsNewestFirst(
+            snap.docs.map((d) => parseSettlementDoc(d.id, d.data() as Record<string, unknown>)),
+          ),
+        );
       },
       onErr,
     ),
@@ -764,19 +652,9 @@ export function subscribeTripDetails(
         onSnapshot(
           logsQ,
           (snap) => {
-            const logs: TripLog[] = snap.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: d.id,
-                action: (data.action ?? 'trip_created') as TripLogAction,
-                actorUid: String(data.actorUid ?? ''),
-                actorName: String(data.actorName ?? 'Traveler'),
-                summary: String(data.summary ?? ''),
-                targetMemberId: data.targetMemberId ? String(data.targetMemberId) : null,
-                createdAt: toIsoString(data.createdAt),
-              };
-            });
-            callbacks.onLogs?.(logs);
+            callbacks.onLogs?.(
+              snap.docs.map((d) => parseTripLogDoc(d.id, d.data() as Record<string, unknown>)),
+            );
           },
           onErr,
         ),
